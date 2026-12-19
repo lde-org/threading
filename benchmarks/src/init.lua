@@ -1,87 +1,175 @@
+-- Wall-clock benchmarks for threading, read from the monotonic clock.
+local ffi = require("ffi")
 local threading = require("threading")
 
-local function bench(name, n, fn)
-	local t0 = os.clock()
-	for _ = 1, n do fn() end
-	local elapsed = os.clock() - t0
-	local us = (elapsed / n) * 1e6
-	io.write(string.format("%-40s  %6d iters  %8.2f us/op  %8.0f ops/s\n",
-		name, n, us, n / elapsed))
+---@type fun(): number
+local now
+if jit.os == "Windows" then
+	ffi.cdef[[
+		int QueryPerformanceCounter(int64_t* count);
+		int QueryPerformanceFrequency(int64_t* frequency);
+	]]
+	local count = ffi.new("int64_t[1]")
+	local frequency = ffi.new("int64_t[1]")
+	ffi.C.QueryPerformanceFrequency(frequency)
+	local hz = assert(tonumber(frequency[0]))
+	now = function()
+		ffi.C.QueryPerformanceCounter(count)
+		return assert(tonumber(count[0])) / hz
+	end
+else
+	ffi.cdef[[
+		typedef struct {
+			long tv_sec;
+			long tv_nsec;
+		} bench_timespec;
+		int clock_gettime(int clock, bench_timespec* out);
+	]]
+	local MONOTONIC = jit.os == "OSX" and 6 or 1
+	local spec = ffi.new("bench_timespec")
+	now = function()
+		ffi.C.clock_gettime(MONOTONIC, spec)
+		return tonumber(spec.tv_sec) + tonumber(spec.tv_nsec) * 1e-9
+	end
 end
 
--- spawn + join, no return value
-bench("spawn+join (no-op)", 200, function()
+---@param name string
+---@param n integer
+---@param elapsed number
+local function report(name, n, elapsed)
+	local us = elapsed / n * 1e6
+	local unit = "us"
+	local value = us
+	if us < 1 then
+		unit = "ns"
+		value = us * 1000
+	end
+	io.write(string.format("%-46s %9d  %10.2f %s/op  %12.0f ops/s\n", name, n, value, unit, n / elapsed))
+end
+
+---@param name string
+---@param n integer
+---@param fn fun()
+local function bench(name, n, fn)
+	-- Warm up: traces, allocator, thread stacks.
+	for _ = 1, math.min(n, 20) do
+		fn()
+	end
+	local started = now()
+	for _ = 1, n do
+		fn()
+	end
+	report(name, n, now() - started)
+end
+
+---@param value unknown
+---@return unknown
+local function identity(value)
+	return value
+end
+
+io.write("== threads ==\n")
+bench("spawn+join, empty function", 500, function()
 	threading.spawn(function() end):join()
 end)
 
--- spawn + join, return a number
-bench("spawn+join (return number)", 200, function()
-	local v = threading.spawn(function() return 42 end):join()
-	assert(v == 42)
+local x = 42
+bench("spawn+join, one primitive upvalue", 500, function()
+	assert(threading.spawn(|| -> x):join() == 42)
 end)
 
--- spawn + join, return a string
-bench("spawn+join (return string)", 200, function()
-	local v = threading.spawn(function() return "hello" end):join()
-	assert(v == "hello")
-end)
-
--- spawn + join with primitive upvalues
-local x, s, b = 99, "world", true
-bench("spawn+join (3 upvalues)", 200, function()
-	local a, c, d = threading.spawn(function() return x, s, b end):join()
-	assert(a == 99 and c == "world" and d == true)
-end)
-
--- concurrent: spawn N then join all
-local function concurrent(n)
-	bench("concurrent spawn+join x" .. n, 20, function()
-		local handles = {}
-		for i = 1, n do
-			handles[i] = threading.spawn(function() return 1 end)
-		end
-		for i = 1, n do
-			assert(handles[i]:join() == 1)
-		end
+do
+	local pool = threading.pool(1, identity)
+	bench("pool:run+join round trip (warm worker)", 20000, function()
+		assert(assert(pool:run(1)):join() == 1)
 	end)
-end
-concurrent(4)
-concurrent(8)
-concurrent(16)
-
--- parallel compute vs serial
-local N = 1000000
-local function serial_sum()
-	local t0 = os.clock()
-	local sum = 0
-	for i = 1, N do sum = sum + i end
-	return os.clock() - t0, sum
+	pool:close()
 end
 
-local function parallel_sum(nthreads)
-	local chunk = N / nthreads
-	local t0 = os.clock()
-	local handles = {}
-	for t = 1, nthreads do
-		local lo = (t - 1) * chunk + 1
-		local hi = t * chunk
-		handles[t] = threading.spawn(function()
-			local acc = 0
-			for i = lo, hi do acc = acc + i end
-			return acc
-		end)
+io.write("\n== done() polling ==\n")
+do
+	local handle = threading.spawn(function()
+		require("threading").sleep(400)
+	end)
+	local started = now()
+	local N = 200000
+	for _ = 1, N do
+		handle:done()
 	end
-	local total = 0
-	for t = 1, nthreads do total = total + handles[t]:join() end
-	return os.clock() - t0, total
+	report("done() while the thread is running", N, now() - started)
+	handle:join()
 end
 
-local st, ss = serial_sum()
-local pt2, ps2 = parallel_sum(2)
-local pt4, ps4 = parallel_sum(4)
+io.write("\n== channels ==\n")
+do
+	local channel = threading.channel()
+	bench("push+pop same thread, number", 1000000, function()
+		channel:push(1)
+		channel:pop()
+	end)
+	bench("push+pop same thread, short string", 200000, function()
+		channel:push("hello")
+		channel:pop()
+	end)
+	local message = { kind = "add", value = 41 }
+	bench("push+pop same thread, small table", 200000, function()
+		channel:push(message)
+		channel:pop()
+	end)
+	channel:close()
+end
 
-assert(ss == ps2 and ss == ps4, "sum mismatch")
-io.write(string.format("\nsum 1..%d\n", N))
-io.write(string.format("  serial:      %.4f s\n", st))
-io.write(string.format("  parallel x2: %.4f s  (%.2fx)\n", pt2, st / pt2))
-io.write(string.format("  parallel x4: %.4f s  (%.2fx)\n", pt4, st / pt4))
+do
+	local requests = threading.channel()
+	local replies = threading.channel()
+	local requestAddress = requests:address()
+	local replyAddress = replies:address()
+	local echo = threading.spawn(function()
+		local lib = require("threading")
+		local inbox = lib.channelFromAddress(requestAddress)
+		local outbox = lib.channelFromAddress(replyAddress)
+		while inbox:wait(math.huge) do
+			local value = inbox:pop()
+			if value == nil then
+				break
+			end
+			outbox:push(value)
+		end
+		outbox:close()
+	end)
+	bench("ping-pong round trip across threads", 20000, function()
+		requests:push(1)
+		replies:wait(math.huge)
+		replies:pop()
+	end)
+	requests:push(nil)
+	echo:join()
+	requests:close()
+	replies:close()
+end
+
+do
+	-- Producer pushes N short strings; main drains them.
+	local N = 200000
+	local channel = threading.channel()
+	local address = channel:address()
+	local started = now()
+	local producer = threading.spawn(function()
+		local outbox = require("threading").channelFromAddress(address)
+		for index = 1, N do
+			outbox:push("item" .. (index % 100))
+		end
+		outbox:close()
+	end)
+	local received = 0
+	while received < N do
+		if channel:wait(math.huge) then
+			while channel:pop() ~= nil do
+				received = received + 1
+			end
+		end
+	end
+	report("producer->consumer stream, short strings", N, now() - started)
+	producer:join()
+	channel:close()
+end

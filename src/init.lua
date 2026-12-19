@@ -1,485 +1,1374 @@
--- Threads for LuaJIT. A thread runs a function in a Lua state of its own, at the same time as the
--- program: what it is handed, and what it hands back, is copied across with string.buffer, so the
--- two never share a Lua value.
---
---   local handle = threading.spawn(function() return heavyWork(input) end)
---   ...
---   if handle:done() then print(handle:join()) end
---
--- A thread's state has the standard libraries, the program's package paths, and -- in a program lde
--- compiled -- the program's own modules, so `require` inside a thread finds what it finds outside.
+-- Threads for LuaJIT: functions in their own Lua states, channels, pools and pinned shared memory.
 local ffi = require("ffi")
 local buffer = require("string.buffer")
 local native = require("threading.native")
-
 local lib = native.lib
+local api = native.api
+local startJob = lib.threading_start
+local doneJob = lib.threading_done
+local joinJob = lib.threading_join
+local freeJob = lib.threading_job_free
+local channelNew = lib.threading_channel_new
+local channelTypedNew = lib.threading_channel_new_typed
+local channelRef = lib.threading_channel_ref
+local channelUnref = lib.threading_channel_unref
+local channelClose = lib.threading_channel_close
+local channelPush = lib.threading_channel_push
+local channelPushSlot = lib.threading_channel_push_slot
+local channelPushString = lib.threading_channel_push_string
+local channelPushMany = lib.threading_channel_push_many
+local channelPopSlot = lib.threading_channel_pop_slot
+local channelPopWaitSlot = lib.threading_channel_pop_wait_slot
+local channelPopMany = lib.threading_channel_pop_many
+local channelPop = lib.threading_channel_pop
+local channelPopWait = lib.threading_channel_pop_wait
+local channelDrain = lib.threading_channel_drain
+local messageFree = lib.threading_message_free
+local channelWait = lib.threading_channel_wait
+local channelCount = lib.threading_channel_count
+local ownerNew = lib.threading_owner_new
+local ownerFree = lib.threading_owner_free
+local sharedNew = lib.threading_shared_new
+local sharedRef = lib.threading_shared_ref
+local sharedUnref = lib.threading_shared_unref
+local sharedCollect = lib.threading_shared_collect
+local sharedNext = lib.threading_shared_next
+local sharedFree = lib.threading_shared_free
+local sharedData = lib.threading_shared_data
+local sharedSize = lib.threading_shared_size
+local sleepMs = lib.threading_sleep
+local unpack = unpack
+local floor = math.floor
+local max = math.max
+local huge = math.huge
+local writer = buffer.new()
+local reader = buffer.new()
+local wReset = writer.reset
+local wEncode = writer.encode
+local wRef = writer.ref
+local rSet = reader.set
+local rDecode = reader.decode
+local ChannelPointer = ffi.typeof("threading_channel*")
+local SharedPointer = ffi.typeof("threading_shared*")
+local sizeOfSizeT = ffi.sizeof("size_t")
+local scalarTypes = {}
+for _, name in ipairs({
+	"int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t",
+	"float", "double", "int", "unsigned", "long", "short", "size_t", "intptr_t", "uintptr_t", "char",
+}) do scalarTypes[name] = true end
+---@class threading.ChannelTypes
+---@field int8_t ffi.int8_t
+---@field uint8_t ffi.uint8_t
+---@field int16_t ffi.int16_t
+---@field uint16_t ffi.uint16_t
+---@field int32_t ffi.int32_t
+---@field uint32_t ffi.uint32_t
+---@field int64_t ffi.int64_t
+---@field uint64_t ffi.uint64_t
+---@field float ffi.float
+---@field double ffi.double
+---@field int ffi.int
+---@field unsigned ffi.unsigned
+---@field long ffi.long
+---@field short ffi.short
+---@field size_t ffi.size_t
+---@field intptr_t ffi.intptr_t
+---@field uintptr_t ffi.uintptr_t
+---@field char ffi.char
+---@field string string
+---@class threading.Pack
+---@field n integer
+---@field [integer] unknown
 
 local threading = {}
+local addressScratch = ffi.new("void*[1]")
+local pointerSize = ffi.sizeof("void*")
+local drainCountScratch = ffi.new("int[1]")
+---@param pointer ffi.ptr<threading_channel>|ffi.ptr<threading_shared>
+local function addressOf(pointer)
+	addressScratch[0] = pointer
+	return ffi.string(addressScratch, pointerSize)
+end
 
--- What runs first in a thread's state: handed the job, it unpacks the function and what it closed
--- over, runs it, and writes back what it answered. Compiled once, and kept for the life of the
--- module: every job points at these bytes.
-local RUNNER = string.dump(assert(load(string.format([==[
-	local ffi = require("ffi")
-	local buffer = require("string.buffer")
-	pcall(ffi.cdef, %q)
-
-	local job = ffi.cast("threading_job*", ...)
-	local api = job.api
-	local input = buffer.decode(ffi.string(job.payload, job.payload_len))
-	api.free(job.payload)
-	job.payload = nil
-
-	package.path = input.path
-	package.cpath = input.cpath
-
-	local fn = assert(load(input.code, "=thread"))
-	for index = 1, input.count do
-		debug.setupvalue(fn, index, input.upvalues[index])
+local owner = ownerNew()
+assert(owner ~= nil, "threading: out of memory")
+owner = ffi.gc(owner, ownerFree)
+---@type table<string, unknown>
+local pins = {}
+local function collectPins()
+	local record = sharedCollect(owner)
+	while record ~= nil do
+		local nextRecord = sharedNext(record)
+		pins[addressOf(record)] = nil
+		sharedFree(record)
+		record = nextRecord
 	end
+end
 
-	local function pack(...) return { n = select("#", ...), ... } end
-	local ok, packed = pcall(buffer.encode, pack(pcall(fn)))
-	if not ok then
-		packed = buffer.encode({ n = 2, false, "a thread's answer cannot be copied back: " .. tostring(packed) })
+---@class threading.Shared
+---@field ptr ffi.ptr<threading_shared>?
+---@field _size integer
+local Shared = {}
+Shared.__index = Shared
+---@type threading.Shared[]
+local jobShared = {}
+---@param shared threading.Shared
+local function trackShared(shared)
+	if debug.getregistry()["threading.inJob"] == true then
+		jobShared[#jobShared + 1] = shared
 	end
+end
 
-	local out = ffi.cast("char*", api.alloc(#packed))
-	ffi.copy(out, packed, #packed)
-	job.result = out
-	job.result_len = #packed
-]==], native.CDEF), "=threading.runner")))
-
-local RUNNER_POINTER = ffi.cast("const char*", RUNNER)
-
--- What runs in a worker kept for more than one job. It loads the pool's function once, then waits
--- for jobs and runs each with the arguments the job was given. The state, the modules the function
--- requires and the traces the JIT compiles all stay: that is the point of a worker rather than a
--- thread a job.
-local WORKER_RUNNER = string.dump(assert(load(string.format([==[
-	local ffi = require("ffi")
-	local buffer = require("string.buffer")
-	pcall(ffi.cdef, %q)
-
-	local worker = ffi.cast("threading_worker*", ...)
-	local startup = buffer.decode(ffi.string(worker.input, worker.input_len))
-
-	package.path = startup.path
-	package.cpath = startup.cpath
-
-	local native = require("threading.native")
-	local lib = native.lib
-	lib.threading_worker_free_input(worker)
-
-	local fn = assert(load(startup.code, "=thread"))
-	for index = 1, startup.count do
-		debug.setupvalue(fn, index, startup.upvalues[index])
+local function releaseJobShared()
+	for index = 1, #jobShared do
+		jobShared[index]:release()
 	end
+	jobShared = {}
+end
 
-	local function pack(...) return { n = select("#", ...), ... } end
+function threading._releaseJobShared()
+	releaseJobShared()
+end
 
-	local function fail(job, text)
-		local packed = buffer.encode({ n = 2, false, text })
-		local out = ffi.cast("char*", job.api.alloc(#packed))
-		ffi.copy(out, packed, #packed)
-		job.result = out
-		job.result_len = #packed
-	end
+---@param record ffi.ptr<threading_shared>
+local function makeShared(record)
+	local shared = setmetatable({ ptr = ffi.gc(record, sharedUnref), _size = tonumber(sharedSize(record)) }, Shared)
+	trackShared(shared)
+	return shared
+end
 
-	local function run(job)
-		local bytes = ffi.string(job.payload, job.payload_len)
-		job.api.free(job.payload)
-		job.payload = nil
-		local input = buffer.decode(bytes)
-		local ok, packed = pcall(buffer.encode, pack(pcall(fn, unpack(input, 1, input.n))))
-		if not ok then
-			packed = buffer.encode({ n = 2, false, "a thread's answer cannot be copied back: " .. tostring(packed) })
-		end
+---@param address string
+local function sharedFromAddress(address)
+	assert(#address == pointerSize, "threading: a shared address is the size of a pointer")
+	ffi.copy(addressScratch, address, pointerSize)
+	return makeShared(ffi.cast(SharedPointer, addressScratch[0]))
+end
 
-		local out = ffi.cast("char*", job.api.alloc(#packed))
-		ffi.copy(out, packed, #packed)
-		job.result = out
-		job.result_len = #packed
-	end
+---@param address unknown
+function threading._sharedFromAddress(address)
+	assert(type(address) == "string", "threading: malformed message")
+	return sharedFromAddress(address)
+end
 
-	while true do
-		local job = lib.threading_worker_wait(worker)
-		if job == nil then break end
-		local ok, err = pcall(run, job)
-		if not ok then fail(job, "thread: " .. tostring(err)) end
-		lib.threading_worker_finish(worker, job)
-	end
-]==], native.CDEF), "=threading.worker")))
-
----@class threading.Handle
----@field private job ffi.cdata?
----@field private results table? # What the thread answered, once joined
----@field private detached boolean? # Whether the thread was let go without being joined
-local Handle = {}
-Handle.__index = Handle
-
---- What a finished job answered, and the job's memory given back.
----@param job ffi.cdata*
----@return table results
-local function takeResults(job)
-	local results
-	if job.error ~= nil then
-		results = { n = 2, false, ffi.string(job.error) }
-		lib.threading_free(job.error)
-	elseif job.result ~= nil then
-		results = buffer.decode(ffi.string(job.result, job.result_len))
-		lib.threading_free(job.result)
+---@param value unknown
+---@param length number?
+function threading.share(value, length)
+	collectPins()
+	local pointer
+	local size
+	if type(value) == "string" then
+		pointer = ffi.cast("void*", ffi.cast("const char*", value))
+		size = #value
 	else
-		results = { n = 2, false, "the thread ended without an answer" }
+		assert(type(value) == "cdata", "threading: share needs a string or cdata")
+		pointer = ffi.cast("void*", value)
+		if length ~= nil then
+			size = floor(length)
+		else
+			local sized, bytes = pcall(ffi.sizeof, value)
+			local computed = sized and tonumber(bytes) or nil
+			assert(computed ~= nil, "threading: share needs a cdata value with a known size")
+			size = floor(computed)
+		end
 	end
-	lib.threading_free(job)
+	local record = sharedNew(owner, pointer, size)
+	assert(record ~= nil, "threading: out of memory")
+	pins[addressOf(record)] = value
+	local shared = setmetatable({ ptr = ffi.gc(record, sharedUnref), _size = size }, Shared)
+	trackShared(shared)
+	return shared
+end
+
+function threading.collect()
+	collectPins()
+end
+
+---@param shared threading.Shared
+local function sharedRecord(shared)
+	local record = shared.ptr
+	assert(record ~= nil, "threading: shared memory was released")
+	return record
+end
+
+function Shared:pointer()
+	return ffi.cast("const char*", sharedData(sharedRecord(self)))
+end
+
+function Shared:size()
+	return self._size
+end
+
+function Shared:string()
+	return ffi.string(sharedData(sharedRecord(self)), self._size)
+end
+
+function Shared:release()
+	local record = self.ptr
+	if record == nil then
+		return
+	end
+	self.ptr = nil
+	ffi.gc(record, nil)
+	sharedUnref(record)
+end
+
+---@type ffi.ptr<threading_shared>[]
+local pendingShared = {}
+local pendingSharedCount = 0
+local function clearPendingShared()
+	for index = 1, pendingSharedCount do
+		pendingShared[index] = nil
+	end
+	pendingSharedCount = 0
+end
+
+---@param record ffi.ptr<threading_shared>
+local function notePendingShared(record)
+	pendingSharedCount = pendingSharedCount + 1
+	pendingShared[pendingSharedCount] = record
+end
+
+local function refPendingShared()
+	for index = 1, pendingSharedCount do
+		sharedRef(pendingShared[index])
+	end
+end
+
+local function unrefPendingShared()
+	for index = 1, pendingSharedCount do
+		sharedUnref(pendingShared[index])
+	end
+end
+
+---@type ffi.ptr<threading_channel>[]
+local pendingChannels = {}
+local pendingChannelCount = 0
+local function clearPendingChannels()
+	for index = 1, pendingChannelCount do
+		pendingChannels[index] = nil
+	end
+	pendingChannelCount = 0
+end
+
+---@param record ffi.ptr<threading_channel>
+local function notePendingChannel(record)
+	pendingChannelCount = pendingChannelCount + 1
+	pendingChannels[pendingChannelCount] = record
+end
+
+local function refPendingChannels()
+	for index = 1, pendingChannelCount do
+		channelRef(pendingChannels[index])
+	end
+end
+
+local function unrefPendingChannels()
+	for index = 1, pendingChannelCount do
+		channelUnref(pendingChannels[index])
+	end
+end
+
+---@param value unknown
+local function expectString(value)
+	assert(type(value) == "string", "threading: malformed message")
+	return value
+end
+
+---@class threading.Channel<T>
+---@field ptr ffi.ptr<threading_channel>?
+---@field addr string
+---@field kind string?
+---@field typeName string?
+---@field elemSize integer?
+---@field scratch ffi.array<ffi.uint64_t>?
+---@field field ffi.dynamic*?
+---@field lenField ffi.dynamic*?
+---@field bytes ffi.ptr<ffi.char>?
+---@field ctype ffi.ctype<ffi.dynamic*>?
+local Channel = {}
+Channel.__index = Channel
+---@param value unknown
+---@param label string
+local function writeEntry(value, label)
+	if type(value) == "table" then
+		if getmetatable(value) == Channel then
+			local record = value.ptr
+			assert(record ~= nil, label .. " is a closed channel")
+			wEncode(writer, 1)
+			wEncode(writer, expectString(value.addr))
+			notePendingChannel(record)
+			return
+		end
+		if getmetatable(value) == Shared then
+			local record = value.ptr
+			assert(record ~= nil, label .. " is released shared memory")
+			wEncode(writer, 2)
+			wEncode(writer, addressOf(record))
+			wEncode(writer, addressOf(ffi.cast("threading_shared*", value:pointer())))
+			wEncode(writer, value:size())
+			notePendingShared(record)
+			return
+		end
+		wEncode(writer, 0)
+		wEncode(writer, value)
+	elseif type(value) == "cdata" then
+		wEncode(writer, 0)
+		local ok, err = pcall(wEncode, writer, value)
+		if not ok then
+			error(err, 0)
+		end
+	elseif type(value) == "nil" or type(value) == "boolean" or type(value) == "number" or type(value) == "string" then
+		wEncode(writer, 0)
+		wEncode(writer, value)
+	else
+		error(label .. " cannot be copied to a thread: it is a " .. type(value), 0)
+	end
+end
+
+---@param value unknown
+local function expectInteger(value)
+	assert(type(value) == "number", "threading: malformed message")
+	return floor(value)
+end
+
+---@param options unknown
+---@return string, string?, integer, integer, string, ffi.ctype<ffi.dynamic*>?
+local function typedSetup(options)
+	assert(type(options) == "table", "threading: a channel spec is a table")
+	local option = options.type
+	local capacity = options.capacity
+	if capacity == nil then
+		capacity = 1024
+	else
+		assert(type(capacity) == "number" and capacity >= 1 and capacity % 1 == 0, "threading: a channel capacity is a positive whole number")
+	end
+	capacity = floor(capacity)
+	if type(option) == "string" then
+		if option == "string" then
+			local length = options.length
+			assert(type(length) == "number" and length >= 0 and length % 1 == 0, "threading: a string channel needs a whole length")
+			length = floor(length)
+			return "string", "string", sizeOfSizeT + length, capacity, "TCs" .. tostring(length) .. ":", nil
+		end
+		assert(scalarTypes[option], "threading: unknown channel type")
+		return "scalar", option, ffi.sizeof(option), capacity, "TCn" .. option .. ":", nil
+	end
+	assert(type(option) == "cdata", "threading: unknown channel type")
+	local name = tostring(option):match("^ctype<(.*)>$")
+	if name ~= nil and scalarTypes[name] then
+		return "scalar", name, ffi.sizeof(option), capacity, "TCn" .. name .. ":", nil
+	end
+	return "struct", nil, ffi.sizeof(option), capacity, "TCx" .. tostring(ffi.sizeof(option)) .. ":", option
+end
+
+---@param channel threading.Channel<unknown>
+---@param kind string
+---@param typeName string?
+---@param elemSize integer
+---@param ctype ffi.ctype<ffi.dynamic*>?
+local function typedFields(channel, kind, typeName, elemSize, ctype)
+	channel.kind = kind
+	channel.typeName = typeName
+	channel.elemSize = elemSize
+	channel.ctype = ctype
+	local scratch = ffi.new("uint64_t[?]", floor((elemSize + 7) / 8))
+	channel.scratch = scratch
+	if kind == "scalar" then
+		channel.field = ffi.cast(assert(typeName) .. "*", scratch)
+	elseif kind == "string" then
+		channel.lenField = ffi.cast("size_t*", scratch)
+		channel.bytes = ffi.cast("const char*", scratch) + sizeOfSizeT
+	end
+end
+
+---@param channel threading.Channel<unknown>
+local function takeTyped(channel)
+	if channel.kind == "scalar" then
+		return tonumber(assert(channel.field)[0])
+	end
+	if channel.kind == "string" then
+		return ffi.string(assert(channel.bytes), assert(tonumber(assert(channel.lenField)[0])))
+	end
+	local value = ffi.new(assert(channel.ctype))
+	ffi.copy(ffi.cast("void*", value), ffi.cast("void*", assert(channel.scratch)), assert(channel.elemSize))
+	return value
+end
+
+--- A queue of string.buffer messages, or a typed ring buffer when given options.
+---@overload fun(): threading.Channel<unknown>
+---@overload fun<K: keyof threading.ChannelTypes>(options: { type: K, capacity: integer?, length: integer? }): threading.Channel<threading.ChannelTypes[K]>
+---@overload fun<T>(options: { type: ffi.ctype<T>, capacity: integer? }): threading.Channel<T>
+---@param options { type: (keyof threading.ChannelTypes)|ffi.ctype<unknown>, capacity: integer?, length: integer? }?
+function threading.channel(options)
+	if options == nil then
+		local pointer = channelNew()
+		assert(pointer ~= nil, "threading: out of memory")
+		return setmetatable({ ptr = ffi.gc(pointer, channelUnref), addr = addressOf(pointer) }, Channel)
+	end
+	local kind, typeName, elemSize, capacity, header, ctype = typedSetup(options)
+	local pointer = channelTypedNew(elemSize, capacity)
+	assert(pointer ~= nil, "threading: out of memory")
+	local channel = setmetatable({ ptr = ffi.gc(pointer, channelUnref), addr = header .. addressOf(pointer) }, Channel)
+	typedFields(channel, kind, typeName, elemSize, ctype)
+	return channel
+end
+
+--- Attaches to a channel another thread made; typed addresses rebuild the typed handle.
+---@generic T
+---@param address string
+---@return threading.Channel<T>
+function threading.channelFromAddress(address)
+	if #address == pointerSize then
+		ffi.copy(addressScratch, address, pointerSize)
+		local pointer = ffi.cast(ChannelPointer, addressScratch[0])
+		channelRef(pointer)
+		return setmetatable({ ptr = ffi.gc(pointer, channelUnref), addr = address }, Channel)
+	end
+	assert(address:sub(1, 2) == "TC", "threading: a channel address is the size of a pointer")
+	local marker = address:sub(3, 3)
+	local colon = address:find(":", 4, true)
+	assert(colon ~= nil and #address == colon + pointerSize, "threading: malformed channel address")
+	ffi.copy(addressScratch, ffi.cast("const char*", address) + colon, pointerSize)
+	local pointer = ffi.cast(ChannelPointer, addressScratch[0])
+	channelRef(pointer)
+	local channel = setmetatable({ ptr = ffi.gc(pointer, channelUnref), addr = address }, Channel)
+	local text = address:sub(4, assert(colon) - 1)
+	if marker == "s" then
+		local length = tonumber(text)
+		assert(length ~= nil and length >= 0, "threading: malformed channel address")
+		typedFields(channel, "string", "string", sizeOfSizeT + floor(assert(length)), nil)
+	elseif marker == "n" then
+		assert(scalarTypes[text], "threading: malformed channel address")
+		typedFields(channel, "scalar", text, ffi.sizeof(text), nil)
+	else
+		error("threading: malformed channel address", 2)
+	end
+	return channel
+end
+
+function Channel:address()
+	return assert(self.ptr ~= nil, "threading: a closed channel has no address") and self.addr
+end
+
+local function decodeEntry()
+	local kind = rDecode(reader)
+	if kind == 1 then
+		local view = threading.channelFromAddress(expectString(rDecode(reader)))
+		channelUnref(assert(view.ptr))
+		return view
+	end
+	if kind == 2 then
+		local record = expectString(rDecode(reader))
+		rDecode(reader)
+		rDecode(reader)
+		return sharedFromAddress(record)
+	end
+	return rDecode(reader)
+end
+
+-- Decodes one tagged message and frees its C copy.
+---@param message ffi.ptr<threading_message>
+---@return unknown...
+local function decodeMessage(message)
+	rSet(reader, message.bytes, message.len)
+	local count = rDecode(reader)
+	if type(count) ~= "number" then
+		messageFree(message)
+		error("threading: malformed message", 0)
+	end
+	count = -floor(count)
+	if count == 1 then
+		local value = decodeEntry()
+		messageFree(message)
+		return value
+	end
+	local values = {}
+	for index = 1, count do
+		values[index] = decodeEntry()
+	end
+	messageFree(message)
+	if count == 0 then
+		return
+	end
+	return unpack(values, 1, count)
+end
+
+---@param self threading.Channel<unknown>
+---@param pointer ffi.ptr<threading_channel>
+---@param ...
+local function pushTyped(self, pointer, ...)
+	assert(select("#", ...) == 1, "threading: a typed channel takes one value per push")
+	local value = ...
+	local kind = self.kind
+	if kind == "string" then
+		assert(type(value) == "string", "threading: this channel takes strings")
+		local code = channelPushString(pointer, value, #value)
+		assert(code ~= 2, "threading: string exceeds channel length")
+		return code == 0
+	end
+	if kind == "scalar" then
+		assert(type(value) == "number" or type(value) == "cdata", "threading: this channel takes numbers")
+		self.field[0] = value
+		return channelPushSlot(pointer, self.scratch) == 0
+	end
+	assert(type(value) == "cdata", "threading: this channel takes a cdata struct")
+	return channelPushSlot(pointer, ffi.cast("const void*", value)) == 0
+end
+
+---@param ... T
+function Channel:push(...)
+	local pointer = self.ptr
+	if pointer == nil then
+		return false
+	end
+	if self.kind ~= nil then
+		return pushTyped(self, pointer, ...)
+	end
+	collectPins()
+	local count = select("#", ...)
+	clearPendingShared()
+	clearPendingChannels()
+	wReset(writer)
+	wEncode(writer, -count)
+	for index = 1, count do
+		writeEntry(select(index, ...), "a message")
+	end
+	refPendingShared()
+	refPendingChannels()
+	local bytes, length = wRef(writer)
+	local pushed = channelPush(pointer, bytes, length) == 0
+	if not pushed then
+		unrefPendingShared()
+		unrefPendingChannels()
+	end
+	clearPendingShared()
+	clearPendingChannels()
+	return pushed
+end
+
+--- Takes the oldest message without waiting, or answers nil when empty.
+---@return T...
+function Channel:pop()
+	local pointer = self.ptr
+	if pointer == nil then
+		return nil
+	end
+	if self.kind ~= nil then
+		if channelPopSlot(pointer, self.scratch) == 0 then
+			return nil
+		end
+		return takeTyped(self)
+	end
+	collectPins()
+	local message = channelPop(pointer)
+	if message == nil then
+		return nil
+	end
+	return decodeMessage(message)
+end
+
+--- Blocks until a message arrives, the timeout passes, or the channel closes.
+---@param milliseconds number?
+---@return T...
+function Channel:take(milliseconds)
+	local pointer = self.ptr
+	if pointer == nil then
+		return nil
+	end
+	local timeout = -1
+	if milliseconds ~= nil and milliseconds ~= huge then
+		timeout = max(0, floor(milliseconds))
+	end
+	if self.kind ~= nil then
+		if channelPopWaitSlot(pointer, self.scratch, timeout) == 0 then
+			return nil
+		end
+		return takeTyped(self)
+	end
+	collectPins()
+	local message = channelPopWait(pointer, timeout)
+	if message == nil then
+		return nil
+	end
+	return decodeMessage(message)
+end
+
+---@param data unknown
+---@param count integer
+function Channel:pushMany(data, count)
+	local pointer = self.ptr
+	if pointer == nil then
+		return 0
+	end
+	assert(self.kind ~= nil and self.kind ~= "string", "threading: pushMany needs a fixed-size typed channel")
+	assert(type(data) == "cdata", "threading: pushMany needs a cdata array")
+	assert(type(count) == "number" and count >= 0 and count % 1 == 0, "threading: pushMany needs a whole count")
+	if count == 0 then
+		return 0
+	end
+	return channelPushMany(pointer, ffi.cast("const void*", data), floor(count))
+end
+
+---@param data unknown
+---@param max integer
+function Channel:popMany(data, max)
+	local pointer = self.ptr
+	if pointer == nil then
+		return 0
+	end
+	assert(self.kind ~= nil and self.kind ~= "string", "threading: popMany needs a fixed-size typed channel")
+	assert(type(data) == "cdata", "threading: popMany needs a cdata array")
+	assert(type(max) == "number" and max >= 0 and max % 1 == 0, "threading: popMany needs a whole max")
+	if max == 0 then
+		return 0
+	end
+	return channelPopMany(pointer, ffi.cast("void*", data), floor(max))
+end
+
+--- Swaps the queue out under one lock, then calls callback for each message outside it.
+---@param callback function
+function Channel:drain(callback)
+	local pointer = self.ptr
+	if pointer == nil then
+		return 0
+	end
+	assert(self.kind == nil, "threading: a typed channel has no drain")
+	collectPins()
+	local message = channelDrain(pointer, drainCountScratch)
+	local count = drainCountScratch[0]
+	while message ~= nil do
+		local nextMessage = message.next
+		callback(decodeMessage(message))
+		message = nextMessage
+	end
+	return count
+end
+
+---@param milliseconds number?
+function Channel:wait(milliseconds)
+	local pointer = self.ptr
+	if pointer == nil then
+		return false
+	end
+	if self.kind == nil then
+		collectPins()
+	end
+	local timeout = -1
+	if milliseconds ~= nil and milliseconds ~= huge then
+		timeout = max(0, floor(milliseconds))
+	end
+	return channelWait(pointer, timeout) ~= 0
+end
+
+function Channel:count()
+	return self.ptr ~= nil and channelCount(self.ptr) or 0
+end
+
+function Channel:close()
+	local pointer = self.ptr
+	if pointer == nil then
+		return
+	end
+	self.ptr = nil
+	ffi.gc(pointer, nil)
+	channelClose(pointer)
+	channelUnref(pointer)
+end
+
+---@param channel threading.Channel
+local function releaseChannel(channel)
+	local pointer = channel.ptr
+	if pointer == nil then
+		return
+	end
+	channel.ptr = nil
+	ffi.gc(pointer, nil)
+	channelUnref(pointer)
+end
+
+local RUNNER = [[
+local input = ...
+local reader = require("string.buffer").new()
+reader:set(input)
+package.path, package.cpath = reader:decode(), reader:decode()
+local fn = assert(load(reader:decode(), "=thread"))
+local registry = debug.getregistry()
+local meta = registry["threading.envMeta"]
+if meta == nil then
+	meta = { __index = _G }
+	registry["threading.envMeta"] = meta
+end
+
+local env = setmetatable({}, meta)
+env._G = env
+setfenv(fn, env)
+registry["threading.inJob"] = true
+local function decode(kind, value)
+	if kind == 1 then
+		return require("threading").channelFromAddress(value)
+	end
+	if kind == 2 then
+		local lib = require("ffi")
+		local slot = registry["threading.sharedSlot"]
+		if slot == nil then
+			slot = lib.new("void*[1]")
+			registry["threading.sharedSlot"] = slot
+		end
+		local data = reader:decode()
+		lib.copy(slot, data, #data)
+		local pointer = lib.cast("const char*", slot[0])
+		local size = reader:decode()
+		local view = registry["threading.sharedView"]
+		if view == nil then
+			view = {}
+			view.__index = view
+			view.pointer = function(self)
+				local data = self._pointer
+				if data == nil then
+					error("threading: shared memory was released", 2)
+				end
+				return lib.cast("const char*", data)
+			end
+			view.size = function(self) return self._size end
+			view.string = function(self)
+				local data = self._pointer
+				if data == nil then
+					error("threading: shared memory was released", 2)
+				end
+				return lib.string(lib.cast("const char*", data), self._size)
+			end
+			view.release = function(self) self._pointer = nil end
+			registry["threading.sharedView"] = view
+		end
+		return setmetatable({ _pointer = pointer, _size = size }, view)
+	end
+	return value
+end
+
+local count = reader:decode()
+for index = 1, count do
+	local kind, value = reader:decode(), reader:decode()
+	debug.setupvalue(fn, index, decode(kind, value))
+end
+
+local function invoke()
+	local n = reader:decode()
+	if n == 0 then
+		return pcall(fn)
+	end
+	local args = {}
+	for index = 1, n do
+		local kind, value = reader:decode(), reader:decode()
+		args[index] = decode(kind, value)
+	end
+	return pcall(fn, unpack(args, 1, n))
+end
+
+local writer = reader
+local function encode(ok, ...)
+	writer:reset()
+	writer:encode(ok)
+	if ok then
+		local count = select("#", ...)
+		writer:encode(count)
+		for index = 1, count do
+			writer:encode((select(index, ...)))
+		end
+	else
+		writer:encode(tostring((...)))
+	end
+end
+
+local ok, err = pcall(encode, invoke())
+if not ok then
+	writer:reset()
+	writer:encode(false)
+	writer:encode("a thread's answer cannot be copied back: " .. tostring(err))
+end
+
+local lib = package.loaded["threading"]
+if lib ~= nil and lib._releaseJobShared ~= nil then
+	lib._releaseJobShared()
+end
+
+registry["threading.inJob"] = nil
+return writer:tostring()
+]]
+local POOL = [[
+local input = ...
+local reader = require("string.buffer").new()
+reader:set(input)
+package.path, package.cpath = reader:decode(), reader:decode()
+require("threading")._poolWorker(reader)
+]]
+local runnerDump
+local poolDump
+local getupvalue = debug.getupvalue
+---@param fn function
+local function writeUpvalues(fn)
+	local count = debug.getinfo(fn, "u").nups
+	wEncode(writer, count)
+	for index = 1, count do
+		local name, value = getupvalue(fn, index)
+		writeEntry(value, "upvalue '" .. tostring(name) .. "'")
+	end
+end
+
+---@param fn function
+---@param ...
+local function writeCode(fn, ...)
+	clearPendingShared()
+	clearPendingChannels()
+	wReset(writer)
+	wEncode(writer, package.path)
+	wEncode(writer, package.cpath)
+	wEncode(writer, string.dump(fn))
+	writeUpvalues(fn)
+	local count = select("#", ...)
+	wEncode(writer, count)
+	for index = 1, count do
+		writeEntry(select(index, ...), "an argument")
+	end
+end
+
+---@type fun(job: ffi.ptr<threading_job>): threading.Pack?, string?
+local function takeResults(job)
+	if job.error_len > 0 then
+		local message = ffi.string(job.error, job.error_len)
+		freeJob(job)
+		return nil, "thread: " .. message
+	end
+	if job.output_len == 0 then
+		freeJob(job)
+		return nil, "the thread ended without an answer"
+	end
+	rSet(reader, job.output, job.output_len)
+	local ok = rDecode(reader)
+	assert(type(ok) == "boolean", "threading: malformed message")
+	if not ok then
+		local message = tostring(rDecode(reader))
+		freeJob(job)
+		return nil, "thread: " .. message
+	end
+	local count = rDecode(reader)
+	assert(type(count) == "number", "threading: malformed message")
+	local countInt = floor(count)
+	---@type threading.Pack
+	local results = {}
+	results.n = countInt
+	for index = 1, countInt do
+		results[index] = rDecode(reader)
+	end
+	freeJob(job)
 	return results
 end
 
---- Whether the thread has finished, without waiting for it: what a program that has a frame to
---- draw asks. A finished thread is joined with `join`, which then does not wait.
----@return boolean
+---@class threading.Handle<R...>
+---@field private job ffi.ptr<threading_job>?
+---@field private results threading.Pack?
+---@field private error string?
+---@field private shared string[]?
+---@field private channels string[]?
+local Handle = {}
+Handle.__index = Handle
 function Handle:done()
-	return self.job == nil or lib.threading_done(self.job) ~= 0
+	return self.job == nil or doneJob(self.job) ~= 0
 end
 
---- Waits for the thread, and answers with what its function returned. An error in the thread is
---- raised here. A handle is joined once; asking again answers the same. A detached handle is never
---- joined, and asking raises.
----@return any ...
+---@return R...
 function Handle:join()
-	if self.detached then error("threading: a detached thread cannot be joined", 2) end
 	local job = self.job
 	if job ~= nil then
 		self.job = nil
-		lib.threading_join(job)
-		self.results = takeResults(job)
-	end
-
-	local results = assert(self.results)
-	if not results[1] then
-		error("thread: " .. tostring(results[2]), 2)
-	end
-	return unpack(results, 2, results.n)
-end
-
---- Lets go of the thread without waiting for it: it runs on and the process ending is what reclaims
---- it. What a program calls for a thread it will not wait out before it exits -- a reader inside a
---- read that takes seconds, a decoder that may never answer. The thread is not joined, and what it
---- answers is never read. Its job, which includes the copy of the API and runner it reads as it
---- starts, is kept for the life of the process: a detached thread has no joiner to give it back.
-function Handle:detach()
-	local job = self.job
-	if job == nil then return end
-	self.job = nil
-	self.results = nil
-	self.detached = true
-	lib.threading_detach(job)
-end
-
---- The upvalues of a function, checked to be copies string.buffer can carry.
----@param fn function
----@return number count
----@return table upvalues
-local function upvaluesOf(fn)
-	local count = debug.getinfo(fn, "u").nups
-	local upvalues = {}
-	for index = 1, count do
-		local name, value = debug.getupvalue(fn, index)
-		local kind = type(value)
-		if kind == "function" or kind == "userdata" or kind == "thread" or kind == "cdata" then
-			error("upvalue '" .. tostring(name) .. "' cannot be copied to a thread: it is a " .. kind, 3)
+		joinJob(job)
+		local results, err = takeResults(job)
+		if results ~= nil then
+			self.results = results
+		else
+			self.error = err
 		end
-		upvalues[index] = value
+		local shared = self.shared
+		if shared ~= nil then
+			self.shared = nil
+			for index = 1, #shared do
+				ffi.copy(addressScratch, shared[index], pointerSize)
+				sharedUnref(ffi.cast(SharedPointer, addressScratch[0]))
+			end
+		end
+		local channels = self.channels
+		if channels ~= nil then
+			self.channels = nil
+			for index = 1, #channels do
+				ffi.copy(addressScratch, channels[index], pointerSize)
+				channelUnref(ffi.cast(ChannelPointer, addressScratch[0]))
+			end
+		end
+		collectPins()
 	end
-	return count, upvalues
+	if self.error ~= nil then
+		error(self.error, 2)
+	end
+	local results = assert(self.results)
+	return unpack(results, 1, results.n)
 end
 
---- Runs `fn` on a thread of its own. Its upvalues are copied into the thread, so each must be
---- something string.buffer can copy -- nil, a boolean, a number, a string, or a table of those --
---- and a change the thread makes to one is its own copy's.
----@param fn function
----@return threading.Handle
-function threading.spawn(fn)
-	local count, upvalues = upvaluesOf(fn)
-
-	local ok, payload = pcall(buffer.encode, {
-		code = string.dump(fn),
-		count = count,
-		upvalues = upvalues,
-		path = package.path,
-		cpath = package.cpath,
-	})
+---@generic A..., R...
+---@param fn fun(...: A...): R...
+---@param ... A...
+---@return threading.Handle<R...>
+function threading.spawn(fn, ...)
+	collectPins()
+	local runner = runnerDump
+	if runner == nil then
+		runner = string.dump(assert(load(RUNNER, "=threading.runner")))
+		runnerDump = runner
+	end
+	local ok, err = pcall(writeCode, fn, ...)
 	if not ok then
-		error("a thread's upvalues cannot be copied to it: " .. tostring(payload), 2)
+		clearPendingShared()
+		clearPendingChannels()
+		error("a thread's upvalues cannot be copied to it: " .. tostring(err), 2)
 	end
-
-	local job = native.newJob()
-	job.runner = RUNNER_POINTER
-	job.runner_len = #RUNNER
-	job.payload, job.payload_len = native.copy(payload)
-
-	local failed = lib.threading_start(job)
-	if failed ~= 0 then
-		lib.threading_free(job.payload)
-		lib.threading_free(job)
-		error("threading: the thread could not be started (" .. tonumber(failed) .. ")", 2)
+	local shared
+	if pendingSharedCount > 0 then
+		shared = {}
+		for index = 1, pendingSharedCount do
+			shared[index] = addressOf(pendingShared[index])
+		end
 	end
+	local channels
+	if pendingChannelCount > 0 then
+		channels = {}
+		for index = 1, pendingChannelCount do
+			channels[index] = addressOf(pendingChannels[index])
+		end
+	end
+	refPendingShared()
+	refPendingChannels()
+	local bytes, length = wRef(writer)
+	local job = startJob(api, runner, #runner, bytes, length)
+	if job == nil then
+		unrefPendingShared()
+		unrefPendingChannels()
+		clearPendingShared()
+		clearPendingChannels()
+		error("threading: the thread could not be started", 2)
+	end
+	clearPendingShared()
+	clearPendingChannels()
+	return setmetatable({ job = job, shared = shared, channels = channels }, Handle)
+end
 
-	return setmetatable({ job = job }, Handle)
+---@generic A...
+---@param count integer
+---@param threads integer
+---@param fn fun(low: integer, high: integer, ...: A...): number
+---@param ... A...
+---@return number
+function threading.parallelFor(count, threads, fn, ...)
+	assert(type(count) == "number" and count >= 0 and count % 1 == 0, "threading: parallelFor needs a whole count")
+	assert(type(threads) == "number" and threads >= 1 and threads % 1 == 0, "threading: parallelFor needs a whole thread count")
+	assert(type(fn) == "function", "threading: parallelFor needs a function")
+	if count == 0 then
+		return 0
+	end
+	local workers = math.min(threads, count)
+	---@type threading.Handle<number>[]
+	local handles = {}
+	for index = 0, workers - 1 do
+		local low = floor(count * index / workers)
+		handles[index + 1] = threading.spawn(fn, low, floor(count * (index + 1) / workers), ...)
+	end
+	local total = 0
+	for index = 1, workers do
+		total = total + assert(handles[index]):join()
+	end
+	return total
 end
 
 ---@class threading.PoolWorker
----@field native ffi.cdata*
----@field handle threading.PoolHandle? # The job it is running or holding for a join, if any
-
----@class threading.Pool
----@field private workers threading.PoolWorker[]
-local Pool = {}
-Pool.__index = Pool
-
----@class threading.PoolHandle
----@field private job ffi.cdata?
----@field private worker threading.PoolWorker
----@field private results table?
+---@field thread ffi.ptr<threading_job>
+---@field inbox threading.Channel<unknown>
+---@field busy boolean
+---@field slot threading.PoolHandle
+---@class threading.PoolHandle<R...>
+---@field pool threading.Pool?
+---@field worker threading.PoolWorker?
+---@field results threading.Pack
+---@field ok boolean?
+---@field ready boolean
+---@field announced boolean
 local PoolHandle = {}
 PoolHandle.__index = PoolHandle
-
---- Whether the worker has finished this job, without waiting for it.
----@return boolean
 function PoolHandle:done()
-	return self.job == nil or lib.threading_done(self.job) ~= 0
-end
-
---- Waits for the job and answers with what the pool's function returned. The worker is free for
---- another `run` as soon as this returns. Joining again answers the same.
----@return any ...
-function PoolHandle:join()
-	local job = self.job
-	if job ~= nil then
-		self.job = nil
-		local worker = self.worker
-		native.waitJob(worker.native, job)
-		self.results = takeResults(job)
-		worker.handle = nil
-		self.worker = nil --[[@as any]]
+	if self.worker == nil or self.ready then
+		return true
 	end
-
-	local results = assert(self.results)
-	if not results[1] then
-		error("thread: " .. tostring(results[2]), 2)
-	end
-	return unpack(results, 2, results.n)
-end
-
---- A pool of `count` threads that run one function over many jobs. `run` hands it the arguments
---- of a call, so a function that decodes a file takes the path and the size rather than closing
---- over them: the function's own upvalues are copied once, when the pool is made.
----
---- A pool starts its threads now. A program that may never use one should make it when it first
---- has a job.
----@param count number
----@param fn function
----@return threading.Pool
-function threading.pool(count, fn)
-	assert(type(count) == "number" and count >= 1 and count % 1 == 0, "threading: a pool needs a whole number of threads")
-	assert(type(fn) == "function", "threading: a pool needs a function to run")
-
-	local upvalueCount, upvalues = upvaluesOf(fn)
-	local startup = buffer.encode({
-		code = string.dump(fn),
-		count = upvalueCount,
-		upvalues = upvalues,
-		path = package.path,
-		cpath = package.cpath,
-	})
-
-	local workers = {}
-	for index = 1, count do
-		local worker = native.newWorker(WORKER_RUNNER, startup)
-		local failed = lib.threading_worker_start(worker)
-		if failed ~= 0 then
-			native.freeWorker(worker)
-			for at = 1, #workers do
-				native.stopWorker(workers[at].native)
-				native.freeWorker(workers[at].native)
-			end
-			error("threading: a worker could not be started (" .. tonumber(failed) .. ")", 2)
-		end
-		workers[index] = { native = worker }
-	end
-
-	return setmetatable({ workers = workers }, Pool)
-end
-
---- Runs the pool's function with these arguments on a free worker, or answers nil when every
---- worker is still busy. The arguments must be something string.buffer can copy.
----@return threading.PoolHandle?
-function Pool:run(...)
-	local workers = self.workers
-	---@type threading.PoolWorker?
-	local worker
-	for index = 1, #workers do
-		local candidate = workers[index]
-		if candidate.handle == nil then
-			worker = candidate
+	local pool = self.pool
+	while not self.ready do
+		if pool == nil or not pool:_takeCompletion(0) then
 			break
 		end
 	end
-	if worker == nil then return nil end
-
-	local ok, payload = pcall(buffer.encode, { n = select("#", ...), ... })
-	if not ok then
-		error("a job's arguments cannot be copied to a thread: " .. tostring(payload), 2)
-	end
-
-	local job = native.newJob()
-	job.payload, job.payload_len = native.copy(payload)
-	local handle = setmetatable({ job = job, worker = worker }, PoolHandle)
-	worker.handle = handle
-
-	---@cast worker -threading.PoolWorker?
-	if native.push(worker.native, job) ~= 0 then
-		worker.handle = nil
-		lib.threading_free(job.payload)
-		lib.threading_free(job)
-		return nil
-	end
-
-	return handle
+	return self.ready
 end
 
---- Stops every worker, first letting a job it is running finish. What a program calls before it
---- goes, or when it will not need the pool again.
+---@return R...
+function PoolHandle:join()
+	local worker = self.worker
+	if worker ~= nil then
+		if not self.ready then
+			local pool = self.pool
+			if pool ~= nil then
+				pool:_waitFor(self)
+			end
+		end
+		worker.busy = false
+		self.worker = nil
+	end
+	if not self.ok then
+		local message = self.results[1]
+		error("thread: " .. tostring(message or "the pool worker ended without an answer"), 2)
+	end
+	return unpack(self.results, 1, self.results.n)
+end
+
+---@class threading.Pool<A..., R...>
+---@field workers threading.PoolWorker[]
+---@field outbox threading.Channel?
+---@field running integer
+local Pool = {}
+Pool.__index = Pool
+---@param worker threading.PoolWorker
+local function stopWorker(worker)
+	worker.inbox:close()
+	joinJob(worker.thread)
+	freeJob(worker.thread)
+end
+
+---@param pool threading.Pool
+---@param message string
+local function abortPool(pool, message)
+	local workers = pool.workers
+	pool.workers = {}
+	for index = 1, #workers do
+		stopWorker(workers[index])
+	end
+	local outbox = pool.outbox
+	if outbox ~= nil then
+		outbox:close()
+		pool.outbox = nil
+	end
+	error(message, 2)
+end
+
+---@type threading.Pack
+local receiveScratch = {}
+receiveScratch.n = 0
+---@param values threading.Pack
+local function fillValues(values, ...)
+	local count = select("#", ...)
+	for index = 1, count do
+		values[index] = select(index, ...)
+	end
+	values.n = count
+end
+
+---@param milliseconds number?
+---@return boolean
+function Pool:_takeCompletion(milliseconds)
+	local outbox = self.outbox
+	if outbox == nil or outbox.ptr == nil then
+		return false
+	end
+	fillValues(receiveScratch, outbox:take(milliseconds))
+	local count = receiveScratch.n
+	if count == 0 then
+		return false
+	end
+	local worker = self.workers[receiveScratch[1]]
+	if worker == nil then
+		return false
+	end
+	self.running = self.running - 1
+	local handle = worker.slot
+	local results = handle.results
+	local resultCount = count - 2
+	for item = 1, resultCount do
+		results[item] = receiveScratch[item + 2]
+	end
+	results.n = resultCount
+	handle.ok = receiveScratch[2]
+	handle.ready = true
+	handle.announced = false
+	return true
+end
+
+---@param handle threading.PoolHandle
+function Pool:_waitFor(handle)
+	while not handle.ready do
+		if not self:_takeCompletion(nil) then
+			local results = handle.results
+			results[1] = "the pool worker ended without an answer"
+			results.n = 1
+			handle.ok = false
+			handle.ready = true
+			break
+		end
+	end
+end
+
+---@generic A..., R...
+---@param count number
+---@param fn fun(...: A...): R...
+---@return threading.Pool<A..., R...>
+function threading.pool(count, fn)
+	assert(type(count) == "number" and count >= 1 and count % 1 == 0, "threading: a pool needs a whole number of threads")
+	assert(type(fn) == "function", "threading: a pool needs a function to run")
+	collectPins()
+	local runner = poolDump
+	if runner == nil then
+		runner = string.dump(assert(load(POOL, "=threading.pool")))
+		poolDump = runner
+	end
+	local outbox = threading.channel()
+	local outboxAddress = outbox:address()
+	local pool = setmetatable({ workers = {}, outbox = outbox, running = 0 }, Pool)
+	for index = 1, count do
+		local inbox = threading.channel()
+		local ok, err = pcall(function()
+			writeCode(fn)
+			wEncode(writer, inbox:address())
+			wEncode(writer, outboxAddress)
+			wEncode(writer, index)
+		end)
+		if not ok then
+			clearPendingShared()
+			clearPendingChannels()
+			inbox:close()
+			abortPool(pool, "a pool's upvalues cannot be copied to it: " .. tostring(err))
+		end
+		refPendingShared()
+		refPendingChannels()
+		local bytes, length = wRef(writer)
+		local job = startJob(api, runner, #runner, bytes, length)
+		if job == nil then
+			unrefPendingShared()
+			unrefPendingChannels()
+			clearPendingShared()
+			clearPendingChannels()
+			inbox:close()
+			abortPool(pool, "threading: a worker could not be started")
+		end
+		clearPendingShared()
+		clearPendingChannels()
+		local handle = setmetatable({ pool = pool, results = { n = 0 }, ready = false, announced = false }, PoolHandle)
+		pool.workers[index] = { thread = job, inbox = inbox, busy = false, slot = handle }
+	end
+	return pool
+end
+
+---@param pool threading.Pool
+---@param range boolean
+---@param ...
+local function dispatchJob(pool, range, ...)
+	for _, worker in ipairs(pool.workers) do
+		if not worker.busy then
+			local handle = worker.slot
+			handle.worker = worker
+			handle.pool = pool
+			handle.ready = false
+			handle.announced = false
+			handle.ok = nil
+			handle.results.n = 0
+			worker.busy = true
+			if not worker.inbox:push(range, ...) then
+				worker.busy = false
+				handle.worker = nil
+				return nil
+			end
+			pool.running = pool.running + 1
+			return handle
+		end
+	end
+	return nil
+end
+
+---@param ... A...
+---@return threading.PoolHandle<R...>?
+function Pool:run(...)
+	return dispatchJob(self, false, ...)
+end
+
+---@param first integer
+---@param last integer
+---@param ... unknown
+function Pool:map(first, last, ...)
+	assert(type(first) == "number" and first % 1 == 0, "threading: map needs whole bounds")
+	assert(type(last) == "number" and last % 1 == 0, "threading: map needs whole bounds")
+	if first > last then
+		return 0
+	end
+	local workers = #self.workers
+	if workers == 0 then
+		error("threading: the pool is closed", 2)
+	end
+	local chunk = max(1, floor((last - first + 1) / (workers * 2)))
+	local total = 0
+	local nextItem = first
+	local active = 0
+	local failure
+	while (failure == nil and nextItem <= last) or active > 0 do
+		while nextItem <= last and failure == nil do
+			local chunkLast = math.min(nextItem + chunk - 1, last)
+			local handle = dispatchJob(self, true, nextItem, chunkLast, ...)
+			if handle == nil then
+				break
+			end
+			active = active + 1
+			nextItem = chunkLast + 1
+		end
+		if active > 0 then
+			local handle = self:wait()
+			if handle == nil then
+				error("threading: the pool ended during map", 2)
+			end
+			local ok, result = pcall(handle.join, handle)
+			active = active - 1
+			if ok then
+				total = total + result
+			elseif failure == nil then
+				failure = result
+			end
+		end
+	end
+	if failure ~= nil then
+		error(failure, 2)
+	end
+	return total
+end
+
+--- Blocks until any job finishes and answers its handle, or nil on timeout.
+---@param milliseconds number?
+---@return threading.PoolHandle<R...>?
+function Pool:wait(milliseconds)
+	while true do
+		for _, worker in ipairs(self.workers) do
+			local handle = worker.slot
+			if worker.busy and handle.ready and not handle.announced then
+				handle.announced = true
+				return handle
+			end
+		end
+		if self.running <= 0 then
+			return nil
+		end
+		if not self:_takeCompletion(milliseconds) then
+			return nil
+		end
+	end
+end
+
 function Pool:close()
 	local workers = self.workers
-	for index = 1, #workers do
-		local worker = workers[index]
-		local handle = worker.handle
-		if handle ~= nil then pcall(handle.join, handle) end
-		native.stopWorker(worker.native)
-		native.freeWorker(worker.native)
+	for _, worker in ipairs(workers) do
+		local handle = worker.slot
+		if worker.busy and handle ~= nil then
+			pcall(handle.join, handle)
+		end
+		stopWorker(worker)
 	end
 	self.workers = {}
+	local outbox = self.outbox
+	if outbox ~= nil then
+		outbox:close()
+		self.outbox = nil
+	end
+	self.running = 0
 end
 
---- Sleeps the calling thread.
 ---@param milliseconds number
 function threading.sleep(milliseconds)
-	lib.threading_sleep(math.max(0, math.floor(milliseconds)))
+	sleepMs(max(0, floor(milliseconds)))
 end
 
----@class threading.Channel
----@field private channel ffi.cdata*? # The C channel; nil once closed
----@field private length ffi.cdata* # Scratch for pop's size, kept so a pop does not allocate
-local Channel = {}
-Channel.__index = Channel
-
---- A pointer as eight raw bytes, which is how a channel crosses to another thread: a Lua number
---- would lose the top bits of an address on arm64, where Android tags heap pointers above 2^53.
----@param pointer ffi.cdata*
----@return string
-local function addressOf(pointer)
-	return ffi.string(ffi.new("void*[1]", pointer), ffi.sizeof("void*"))
-end
-
----@param address string
----@return ffi.cdata* pointer
-local function pointerOf(address)
-	assert(#address == ffi.sizeof("void*"), "threading: a channel address is the size of a pointer")
-	return ffi.cast("threading_channel*", ffi.cast("void* const*", address)[0])
-end
-
---- A channel of our own: messages are queued on it, and another thread is handed its address with
---- `address`, attaching to it with `threading.channelFromAddress`. What is pushed is copied with
---- string.buffer -- nil, booleans, numbers, strings and tables of those -- and never shared.
----@return threading.Channel
-function threading.channel()
-	local pointer = lib.threading_channel_new()
-	assert(pointer ~= nil, "threading: out of memory")
-	return setmetatable({ channel = pointer, length = ffi.new("size_t[1]") }, Channel)
-end
-
---- Attaches to a channel another thread made, from the address it handed over. The channel is kept
---- alive by this reference until `close`, whatever the other thread does with its own.
----@param address string
----@return threading.Channel
-function threading.channelFromAddress(address)
-	local pointer = pointerOf(address)
-	lib.threading_channel_ref(pointer)
-	return setmetatable({ channel = pointer, length = ffi.new("size_t[1]") }, Channel)
-end
-
---- The eight bytes another thread needs to attach to this channel.
----@return string
-function Channel:address()
-	local pointer = self.channel
-	assert(pointer ~= nil, "threading: a closed channel has no address")
-	return addressOf(pointer)
-end
-
---- Queues values for whoever reads the channel, without waiting. Answers false when the channel is
---- closed. Each value must be something string.buffer can copy: nil, a boolean, a number, a
---- string, or a table of those.
----@param ... any
----@return boolean pushed
-function Channel:push(...)
-	local pointer = self.channel
-	if pointer == nil then return false end
-	local packed = buffer.encode({ n = select("#", ...), ... })
-	return lib.threading_channel_push(pointer, packed, #packed) == 0
-end
-
---- Takes the oldest message, without waiting: nil when the channel is empty. What was pushed is
---- answered as the values it was pushed with.
----@return any ...
-function Channel:pop()
-	local pointer = self.channel
-	if pointer == nil then return nil end
-
-	local length = self.length
-	local bytes = lib.threading_channel_pop(pointer, length)
-	if bytes == nil then return nil end
-
-	local packed = ffi.string(bytes, length[0])
-	lib.threading_free(bytes)
-	local decoded = buffer.decode(packed)
-	return unpack(decoded, 1, decoded.n)
-end
-
---- Waits until a message is queued, or the time runs out. Answers whether there is one to pop. A
---- wait of `math.huge` waits without a timeout -- until a message arrives, or the channel is
---- closed with nothing in it, which answers false. A wait of 0 only looks, which is the same
---- question `count` answers.
----@param milliseconds number
----@return boolean available
-function Channel:wait(milliseconds)
-	local pointer = self.channel
-	if pointer == nil then return false end
-	if milliseconds == math.huge then
-		return lib.threading_channel_wait(pointer, -1) ~= 0
+local function freshEnv()
+	local registry = debug.getregistry()
+	local meta = registry["threading.envMeta"]
+	if meta == nil then
+		meta = { __index = _G }
+		registry["threading.envMeta"] = meta
 	end
-	return lib.threading_channel_wait(pointer, math.max(0, math.floor(milliseconds or 0))) ~= 0
+	local env = setmetatable({}, meta)
+	env._G = env
+	return env
 end
 
---- How many messages are waiting.
----@return number
-function Channel:count()
-	local pointer = self.channel
-	if pointer == nil then return 0 end
-	return tonumber(lib.threading_channel_count(pointer))
+---@param startup string.buffer
+function threading._poolWorker(startup)
+	local registry = debug.getregistry()
+	releaseJobShared()
+	registry["threading.inJob"] = true
+	---@type fun(...): number
+	local fn = assert(load(expectString(rDecode(startup)), "=thread"))
+	local count = expectInteger(rDecode(startup))
+	for index = 1, count do
+		local kind = expectInteger(rDecode(startup))
+		local value = rDecode(startup)
+		if kind == 1 then
+			value = threading.channelFromAddress(expectString(value))
+			channelUnref(assert(value.ptr))
+		elseif kind == 2 then
+			value = sharedFromAddress(expectString(value))
+		end
+		debug.setupvalue(fn, index, value)
+	end
+	setfenv(fn, freshEnv())
+	expectInteger(rDecode(startup))
+	local inbox = threading.channelFromAddress(expectString(rDecode(startup)))
+	local outbox = threading.channelFromAddress(expectString(rDecode(startup)))
+	local workerIndex = expectInteger(rDecode(startup))
+	---@param first integer
+	---@param last integer
+	---@param ... unknown
+	local function runRange(first, last, ...)
+		local total = 0
+		if select("#", ...) == 0 then
+			for item = first, last do
+				total = total + fn(item)
+			end
+		else
+			for item = first, last do
+				total = total + fn(item, ...)
+			end
+		end
+		return total
+	end
+	---@param range unknown
+	---@param ... unknown
+	local function dispatch(range, ...)
+		if range then
+			return pcall(runRange, ...)
+		end
+		return pcall(fn, ...)
+	end
+	---@param range unknown
+	---@param ... unknown
+	local function serve(range, ...)
+		if range == nil then
+			return false
+		end
+		local ok, err = pcall(outbox.push, outbox, workerIndex, dispatch(range, ...))
+		if not ok then
+			pcall(outbox.push, outbox, workerIndex, false, "a thread's answer cannot be copied back: " .. tostring(err))
+		end
+		return true
+	end
+	while serve(inbox:take(huge)) do end
+	releaseJobShared()
+	registry["threading.inJob"] = nil
+	releaseChannel(inbox)
+	releaseChannel(outbox)
 end
-
---- Gives this state's reference back and wakes a reader, if this is the state that closes it. What
---- is already queued can still be popped; nothing more can be pushed. Closing twice does nothing.
-function Channel:close()
-	local pointer = self.channel
-	if pointer == nil then return end
-	self.channel = nil
-	lib.threading_channel_close(pointer)
-	lib.threading_channel_unref(pointer)
-end
-
-Channel.__gc = Channel.close
 
 return threading

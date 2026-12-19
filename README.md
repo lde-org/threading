@@ -1,143 +1,172 @@
 # threading
 
-Threads for LuaJIT. A thread runs a function in a Lua state of its own, at the same time as the
-program; what goes in and what comes back is copied with `string.buffer`, so no Lua value is ever
-shared between threads.
+Threading for LuaJIT.
 
-Runs on Linux, macOS, FreeBSD and Android (pthreads) and Windows (`CreateThread`), on x86-64 and
-ARM64. The thread entry point is a small C library that `build.lua` compiles for whichever target
-lde is building, with the compiler lde picks for it, so `lde compile --target ...` and Android APKs
-get a library for their own platform.
+Each thread runs a function in its own Lua state. Nothing is shared by accident: values are
+copied, and memory is shared only when you say so. Typed channels, pools and shared buffers keep
+the per-call overhead within reach of hand-written pthreads code.
 
-## Usage
-
-Set up [lde](https://lde.sh)
+Linux, macOS, FreeBSD, Android and Windows, on x86-64 and ARM64.
 
 ```
-lde add threading --git https://github.com/lde-org/threading
+lde add threading
 ```
+
+## A thread
 
 ```lua
 local threading = require("threading")
+
+local handle = threading.spawn(function(a, b)
+	return a + b
+end, 20, 22)
+
+print(handle:join()) --> 42
 ```
 
-### Spawn and join
+Arguments and upvalues are copied in, return values are copied out, and errors are raised by
+`join`. Check `handle:done()` to poll from a frame loop without blocking. `require` works inside
+the thread.
+
+Spawning is cheap: finished threads and their Lua states are kept and reused. Each job gets a
+fresh global table, so one job's globals never leak into the next. Loaded modules stay loaded.
+
+## Pools
+
+Keep a few warm workers and feed them jobs:
 
 ```lua
-local handle = threading.spawn(function()
-    return 42, "hello"
+local threading = require("threading")
+
+local pool = threading.pool(4, function(name)
+	return string.upper(name)
 end)
 
--- do other work while the thread runs...
+pool:run("cover.jpg")
+pool:run("banner.jpg")
 
-local num, str = handle:join()
-print(num, str)  --> 42  hello
+local done = pool:wait()  -- whichever finishes first
+local name = done:join()
+
+pool:close()
 ```
 
-`join` waits for the thread and answers with what its function returned. Joining again answers the
-same.
-
-### Polling without waiting
-
-A program with a frame to draw asks whether a thread has finished instead of waiting for it:
+For many small jobs, hand the pool a whole range at once. It splits the range into chunks, so
+you don't pay a round trip per item:
 
 ```lua
-local handle = threading.spawn(function() return decode(path) end)
+local threading = require("threading")
 
--- every frame:
-if handle:done() then
-    local result = handle:join() -- does not wait: the thread has finished
-end
+local squares = threading.pool(8, function(i) return i * i end)
+print(squares:map(1, 1000000))  -- sum of every answer
+squares:close()
 ```
 
-### A pool of workers
+## Channels
 
-Starting a thread makes a Lua state and fills it with modules, which is too much to pay per item
-when a program decodes many similar things -- covers, thumbnails, samples. A pool keeps a few
-threads (and their states, modules and JIT traces) and runs one function over many jobs:
+A channel is a thread-safe queue. Pass it to a thread like any other value:
 
 ```lua
-local pool = threading.pool(2, function(path, size)
-    local image = require("image")
-    return image.load(path, { width = size, height = size })
+local threading = require("threading")
+
+local jobs = threading.channel()
+
+local worker = threading.spawn(function()
+	local total = 0
+	while true do
+		local value = jobs:take()  -- waits; nil once the channel is closed and empty
+		if value == nil then break end
+		total = total + value
+	end
+	return total
 end)
 
-local handle = pool:run("cover.jpg", 512)
-if handle ~= nil then
-    -- every frame:
-    if handle:done() then
-        local picture = handle:join()
-        -- the worker that ran this job is free for another `run`
-    end
-end
+jobs:push(1)
+jobs:push(2)
+jobs:close()
+print(worker:join()) --> 3
 ```
 
-The function takes the arguments `run` was given rather than closing over them. Its own upvalues
-are copied once, when the pool is made, and must be something `string.buffer` can copy.
-`run` answers `nil` while every worker is busy; `close` stops the pool after letting a running job
-finish.
+Also `pop()` (never waits), `drain(fn)` (everything queued, in one lock) and `count()`. A plain
+channel carries any Lua value `string.buffer` can encode.
 
-### Passing data in
+### Typed channels
 
-A thread's upvalues are copied into it. Each must be something `string.buffer` can copy: `nil`, a
-boolean, a number, a string, or a table of those. A function, a userdata or a cdata upvalue is an
-error at `spawn`.
+Give a channel a type and it becomes a ring buffer of raw C slots. Nothing is encoded or
+allocated per message.
 
 ```lua
-local paths = { "a.png", "b.png" }
-local scale = 2
+local ffi = require("ffi")
+local threading = require("threading")
 
-local handle = threading.spawn(function()
-    local out = {}
-    for i, p in ipairs(paths) do out[i] = p .. "@" .. scale end
-    return out
-end)
+local ints = threading.channel({ type = "uint64_t", capacity = 1024 })
+ints:push(42)
+local n = ints:take()  -- ffi.uint64_t
 
-print(handle:join()[1])  --> a.png@2
+local names = threading.channel({ type = "string", length = 32 })
+
+ffi.cdef [[ typedef struct { int id; double weight; } item; ]]
+local items = threading.channel({ type = ffi.typeof("item") })
 ```
 
-A thread changing an upvalue changes its own copy.
+Move many values in one call with `pushMany(array, count)` and `popMany(array, max)`.
 
-### Requiring modules in a thread
+With [lye](https://github.com/lde-org/lye), the type flows into the code: `ints:pop()` is
+`ffi.uint64_t?`, pushing a string into `ints` is an error, and `{ type = "u7" }` is rejected
+before you run anything.
 
-A thread's state has the standard libraries and the program's `package.path` and `package.cpath`,
-so `require` inside a thread finds what it finds outside:
+## Shared memory
+
+Large data shouldn't be copied. `share` pins a buffer and hands threads a view of the same
+memory:
 
 ```lua
-threading.spawn(function()
-    local json = require("json")
-    return json.encode({ ok = true })
-end):join()
+local ffi = require("ffi")
+local threading = require("threading")
+local n = 1024
+local data = ffi.new("double[?]", n)
+local shared = threading.share(data)
+
+local sum = threading.parallelFor(n, 8, function(low, high, view)
+	local ffi = require("ffi")  -- modules are required in the thread, not captured
+	local values = ffi.cast("const double*", view:pointer())
+	local total = 0
+	for i = low, high - 1 do total = total + values[i] end
+	return total
+end, shared)
+
+shared:release()
 ```
 
-In a program `lde compile` built -- an executable or an APK -- the modules are inside the program
-rather than on disk. lde exports `lde_preload` from what it compiles, and a thread's state is given
-the program's modules through it, so the same `require` works there too. A host lde did not build
-has no `lde_preload`, and a thread there finds modules through the paths alone.
+The buffer stays alive until every thread has let go of it, even if your own reference is
+collected first.
 
-### Errors
+## How fast
 
-An error in a thread is raised by `join`:
+Measured against the same workloads written in C with pthreads (`benchmarks/compare/`), on
+8 cores. Below 1× means faster than C.
 
-```lua
-local handle = threading.spawn(function()
-    error("something went wrong")
-end)
+| Workload                                   |     vs C |
+| ------------------------------------------ | -------: |
+| CPU-bound work                             |     0.8× |
+| spawn + join                               | 0.4–0.8× |
+| 1M integers through a typed channel        | 0.9–1.1× |
+| 1M integers, 1024 per call                 | 1.0–1.2× |
+| 200k strings through a typed channel       | 1.1–1.6× |
+| summing 16 MB with `parallelFor` + `share` | 1.1–1.4× |
+| 100k tiny tasks with `pool:map`            | 1.6–2.4× |
 
-local ok, err = pcall(handle.join, handle)
-print(err)  --> thread: ...: something went wrong
-```
+The flexible paths (untyped channels, one pool job per item, copying big tables) are slower
+(2–17×) because every value is encoded. Reach for the typed or batched forms when it matters.
 
-### Sleeping
+Run it yourself: `bash benchmarks/compare/run.sh`.
 
-```lua
-threading.sleep(500)  -- sleeps the calling thread for 500ms
-```
+## Good to know
 
-## Notes
-
-- Join every handle: a thread's memory is given back by `join`.
-- Starting a thread makes a Lua state, so it costs a few hundred microseconds; it is for work that
-  takes longer than that.
-- On Android the Lua runtime lives in the app's `libmain.so`, which the process does not export;
-  the `android` feature brings the module that opens it.
+- Join every handle you spawn. That's when its memory is freed.
+- A plain channel or argument can carry nil, booleans, numbers, strings, tables of those, and
+  cdata. Functions, coroutines and modules can't cross threads: `require` what you need inside
+  the thread's function.
+- A reused thread keeps its loaded modules, the registry and JIT settings between jobs. Only
+  globals start fresh.
+- On Android, enable the `android` feature: the Lua runtime lives in the app's `libmain.so`.
