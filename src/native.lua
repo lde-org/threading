@@ -46,6 +46,7 @@ ffi.cdef [[
 	int threading_done(threading_job* job);
 	void threading_join(threading_job* job);
 	void threading_job_free(threading_job* job);
+	int threading_detach(threading_job* job, threading_channel* const* channels, int channel_count, threading_shared* const* shared, int shared_count);
 	threading_channel* threading_channel_new(void);
 	threading_channel* threading_channel_new_typed(size_t elem_size, int capacity);
 	void threading_channel_ref(threading_channel* channel);

@@ -163,7 +163,9 @@ Run it yourself: `bash benchmarks/compare/run.sh`.
 
 ## Good to know
 
-- Join every handle you spawn. That's when its memory is freed.
+- Join every handle you spawn. That's when its memory is freed. A thread you won't wait for, such
+  as a read that may hang on a network mount, can be let go with `handle:detach()` instead: it
+  runs on, and frees itself when it finishes. A detached handle can't be joined.
 - A plain channel or argument can carry nil, booleans, numbers, strings, tables of those, and
   cdata. Functions, coroutines and modules can't cross threads: `require` what you need inside
   the thread's function.

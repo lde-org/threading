@@ -71,6 +71,13 @@ typedef struct threading_job {
 	size_t runner_len;
 	char* input;
 	size_t input_len;
+	/* Set by threading_detach, under pool_lock: the worker frees the job when it finishes, and
+	 * gives back the references the spawn took for the channels and shared buffers it was handed. */
+	int detached;
+	struct threading_channel** channels;
+	int channel_count;
+	struct threading_shared** shared;
+	int shared_count;
 } threading_job;
 
 typedef struct threading_message {
@@ -288,6 +295,22 @@ static void execute_job(lua_State* L, const threading_api* api, threading_job* j
 	api->settop(L, 0);
 }
 
+EXPORT void threading_channel_unref(struct threading_channel* c);
+EXPORT void threading_shared_unref(struct threading_shared* record);
+EXPORT void threading_job_free(threading_job* job);
+
+/* A detached job's end: nobody joins it, so the worker gives back what join would have. */
+static void release_detached(threading_job* job)
+{
+	for (int index = 0; index < job->channel_count; ++index) {
+		threading_channel_unref(job->channels[index]);
+	}
+	for (int index = 0; index < job->shared_count; ++index) {
+		threading_shared_unref(job->shared[index]);
+	}
+	threading_job_free(job);
+}
+
 static void worker_main(threading_worker* worker)
 {
 	lua_State* L = NULL;
@@ -310,6 +333,11 @@ static void worker_main(threading_worker* worker)
 		MUTEX_LOCK(&pool_lock);
 		ATOMIC_SET(&job->done, 1);
 		COND_WAKE(&pool_done_cond);
+		if (job->detached) {
+			MUTEX_UNLOCK(&pool_lock);
+			release_detached(job);
+			MUTEX_LOCK(&pool_lock);
+		}
 		if (state_failed) {
 			MUTEX_UNLOCK(&pool_lock);
 			break;
@@ -473,7 +501,49 @@ EXPORT void threading_job_free(threading_job* job)
 	free(job->error);
 	free(job->runner);
 	free(job->input);
+	free(job->channels);
+	free(job->shared);
 	free(job);
+}
+
+/* Lets go of a job nobody will join. 1: the worker frees it, and gives back the references in
+ * `channels` and `shared`, when it finishes. 0: it had already finished, and the caller frees it
+ * and gives them back itself, as join does. -1: no memory to keep the references in. The arrays are
+ * copied; only this call and the worker's last step look at `detached`, both under pool_lock. */
+EXPORT int threading_detach(threading_job* job, struct threading_channel* const* channels, int channel_count,
+	struct threading_shared* const* shared, int shared_count)
+{
+	struct threading_channel** ownedChannels = NULL;
+	struct threading_shared** ownedShared = NULL;
+	if (channel_count > 0) {
+		ownedChannels = (struct threading_channel**)malloc(sizeof(*ownedChannels) * (size_t)channel_count);
+		if (ownedChannels == NULL) {
+			return -1;
+		}
+		memcpy(ownedChannels, channels, sizeof(*ownedChannels) * (size_t)channel_count);
+	}
+	if (shared_count > 0) {
+		ownedShared = (struct threading_shared**)malloc(sizeof(*ownedShared) * (size_t)shared_count);
+		if (ownedShared == NULL) {
+			free(ownedChannels);
+			return -1;
+		}
+		memcpy(ownedShared, shared, sizeof(*ownedShared) * (size_t)shared_count);
+	}
+	MUTEX_LOCK(&pool_lock);
+	if (ATOMIC_LOAD(&job->done) != 0) {
+		MUTEX_UNLOCK(&pool_lock);
+		free(ownedChannels);
+		free(ownedShared);
+		return 0;
+	}
+	job->channels = ownedChannels;
+	job->channel_count = channel_count;
+	job->shared = ownedShared;
+	job->shared_count = shared_count;
+	job->detached = 1;
+	MUTEX_UNLOCK(&pool_lock);
+	return 1;
 }
 
 static threading_channel* make_channel(size_t elem_size, int capacity)

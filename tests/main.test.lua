@@ -493,6 +493,101 @@ test.it("keeps shared memory pinned while a thread uses it after the owner relea
 	proceed:close()
 end)
 
+--- Collects until `finalized()` reaches `count`, for at most a few seconds: a detached thread gives
+--- its references back on its own worker, after the job returns.
+---@param finalized fun(): integer
+---@param count integer
+local function collectUntil(finalized, count)
+	for _ = 1, 500 do
+		threading.collect()
+		collectgarbage()
+		collectgarbage()
+		if finalized() >= count then
+			return
+		end
+		threading.sleep(5)
+	end
+end
+
+test.it("runs a detached thread to the end and gives back the shared memory it was handed", function()
+	local finalized = 0
+	---@type threading.Shared?
+	local shared
+	do
+		local data = ffi.gc(ffi.new("char[?]", 8), function()
+			finalized = finalized + 1
+		end)
+		ffi.copy(data, "abcdefgh", 8)
+		shared = threading.share(data)
+	end
+	local proceed = threading.channel()
+	local out = threading.channel()
+	local handle = threading.spawn(function()
+		local lib = require("ffi")
+		proceed:take()
+		out:push(lib.string(assert(shared):pointer(), 8))
+	end)
+	handle:detach()
+	test.errors(function() handle:join() end, nil, "a detached thread cannot be joined")
+	handle:detach()
+	shared = nil
+	test.truthy(proceed:push(true))
+	test.equal(out:take(1000), "abcdefgh", "the detached thread ran on")
+	collectUntil(function() return finalized end, 1)
+	test.equal(finalized, 1, "its finish gave the shared memory back")
+	proceed:close()
+	out:close()
+end)
+
+test.it("frees a thread detached after it finished", function()
+	local finalized = 0
+	---@type threading.Shared?
+	local shared
+	do
+		local data = ffi.gc(ffi.new("char[?]", 8), function()
+			finalized = finalized + 1
+		end)
+		shared = threading.share(data)
+	end
+	local handle = threading.spawn(function() return assert(shared):size() end)
+	shared = nil
+	for _ = 1, 1000 do
+		if handle:done() then
+			break
+		end
+		threading.sleep(1)
+	end
+	test.truthy(handle:done())
+	handle:detach()
+	collectUntil(function() return finalized end, 1)
+	test.equal(finalized, 1, "detaching a finished thread gave its references back at once")
+end)
+
+test.it("gives every reference back when detach races the thread's end", function()
+	local count = 300
+	local finalized = 0
+	local function onFree()
+		finalized = finalized + 1
+	end
+	for index = 1, count do
+		local data = ffi.gc(ffi.new("char[?]", 4), onFree)
+		local shared = threading.share(data)
+		local channel = threading.channel()
+		local handle = threading.spawn(function()
+			channel:push(index)
+			return assert(shared):size()
+		end)
+		-- Half detach at once, half after a moment: both sides of the race with the worker's end.
+		if index % 2 == 0 then
+			threading.sleep(0)
+		end
+		handle:detach()
+		channel:close()
+	end
+	collectUntil(function() return finalized end, count)
+	test.equal(finalized, count, "every detached thread's shared memory came back")
+end)
+
 test.it("passes typed scalar, string, and struct values through ring channels", function()
 	local numbers = threading.channel({ type = "double", capacity = 4 })
 	test.truthy(numbers:push(1.5))

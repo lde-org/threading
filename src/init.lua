@@ -8,6 +8,7 @@ local startJob = lib.threading_start
 local doneJob = lib.threading_done
 local joinJob = lib.threading_join
 local freeJob = lib.threading_job_free
+local detachJob = lib.threading_detach
 local channelNew = lib.threading_channel_new
 local channelTypedNew = lib.threading_channel_new_typed
 local channelRef = lib.threading_channel_ref
@@ -869,14 +870,40 @@ end
 ---@field private error string?
 ---@field private shared string[]?
 ---@field private channels string[]?
+---@field private detached boolean?
 local Handle = {}
 Handle.__index = Handle
 function Handle:done()
 	return self.job == nil or doneJob(self.job) ~= 0
 end
 
+--- Gives back the references the spawn took for the shared buffers and channels it was handed.
+---@private
+function Handle:releaseReferences()
+	local shared = self.shared
+	if shared ~= nil then
+		self.shared = nil
+		for index = 1, #shared do
+			ffi.copy(addressScratch, shared[index], pointerSize)
+			sharedUnref(ffi.cast(SharedPointer, addressScratch[0]))
+		end
+	end
+	local channels = self.channels
+	if channels ~= nil then
+		self.channels = nil
+		for index = 1, #channels do
+			ffi.copy(addressScratch, channels[index], pointerSize)
+			channelUnref(ffi.cast(ChannelPointer, addressScratch[0]))
+		end
+	end
+	collectPins()
+end
+
 ---@return R...
 function Handle:join()
+	if self.detached then
+		error("threading: a detached thread cannot be joined", 2)
+	end
 	local job = self.job
 	if job ~= nil then
 		self.job = nil
@@ -887,29 +914,59 @@ function Handle:join()
 		else
 			self.error = err
 		end
-		local shared = self.shared
-		if shared ~= nil then
-			self.shared = nil
-			for index = 1, #shared do
-				ffi.copy(addressScratch, shared[index], pointerSize)
-				sharedUnref(ffi.cast(SharedPointer, addressScratch[0]))
-			end
-		end
-		local channels = self.channels
-		if channels ~= nil then
-			self.channels = nil
-			for index = 1, #channels do
-				ffi.copy(addressScratch, channels[index], pointerSize)
-				channelUnref(ffi.cast(ChannelPointer, addressScratch[0]))
-			end
-		end
-		collectPins()
+		self:releaseReferences()
 	end
 	if self.error ~= nil then
 		error(self.error, 2)
 	end
 	local results = assert(self.results)
 	return unpack(results, 1, results.n)
+end
+
+--- Lets the thread go without waiting for it: what a program calls for a thread it will not join,
+--- such as a reader inside a read that may take seconds. The thread runs on, and when it finishes
+--- its job is freed and the channels and shared buffers it was handed are given back, as a join
+--- would. What it answers is never read. A detached handle cannot be joined; detaching twice, or a
+--- joined handle, does nothing.
+function Handle:detach()
+	local job = self.job
+	if job == nil then
+		return
+	end
+	local channels, shared = self.channels, self.shared
+	local channelCount = channels ~= nil and #channels or 0
+	local sharedCount = shared ~= nil and #shared or 0
+	local channelPointers = nil
+	if channels ~= nil and channelCount > 0 then
+		channelPointers = ffi.new("threading_channel*[?]", channelCount)
+		for index = 1, channelCount do
+			ffi.copy(addressScratch, channels[index], pointerSize)
+			channelPointers[index - 1] = ffi.cast(ChannelPointer, addressScratch[0])
+		end
+	end
+	local sharedPointers = nil
+	if shared ~= nil and sharedCount > 0 then
+		sharedPointers = ffi.new("threading_shared*[?]", sharedCount)
+		for index = 1, sharedCount do
+			ffi.copy(addressScratch, shared[index], pointerSize)
+			sharedPointers[index - 1] = ffi.cast(SharedPointer, addressScratch[0])
+		end
+	end
+	local outcome = detachJob(job, channelPointers, channelCount, sharedPointers, sharedCount)
+	if outcome < 0 then
+		error("threading: out of memory detaching a thread", 2)
+	end
+	self.job = nil
+	self.detached = true
+	if outcome == 0 then
+		-- It had already finished: nothing will free it but this.
+		freeJob(job)
+		self:releaseReferences()
+	else
+		-- The worker gives the references back when it finishes.
+		self.shared = nil
+		self.channels = nil
+	end
 end
 
 ---@generic A..., R...
