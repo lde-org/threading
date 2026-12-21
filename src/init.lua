@@ -1198,6 +1198,10 @@ function threading.pool(count, fn)
 			wEncode(writer, inbox:address())
 			wEncode(writer, outboxAddress)
 			wEncode(writer, index)
+			-- The worker attaches to both after this returns, perhaps after a close here has let go
+			-- of this side's reference: it is handed one of its own, which it adopts.
+			notePendingChannel(assert(inbox.ptr))
+			notePendingChannel(assert(outbox.ptr))
 		end)
 		if not ok then
 			clearPendingShared()
@@ -1382,8 +1386,11 @@ function threading._poolWorker(startup)
 	end
 	setfenv(fn, freshEnv())
 	expectInteger(rDecode(startup))
+	-- Each arrives with the reference the pool took for this worker, which the view adopts.
 	local inbox = threading.channelFromAddress(expectString(rDecode(startup)))
+	channelUnref(assert(inbox.ptr))
 	local outbox = threading.channelFromAddress(expectString(rDecode(startup)))
+	channelUnref(assert(outbox.ptr))
 	local workerIndex = expectInteger(rDecode(startup))
 	---@param first integer
 	---@param last integer

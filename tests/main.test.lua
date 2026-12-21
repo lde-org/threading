@@ -112,6 +112,17 @@ test.it("runs many jobs on one pool worker and keeps its state", function()
 	pool:close()
 end)
 
+test.it("closes a pool straight after making it, before its workers have attached", function()
+	-- A worker attaches to its inbox and the pool's outbox after `pool` returns; a close that
+	-- comes first must not free either from under it.
+	for _ = 1, 200 do
+		threading.pool(2, double):close()
+	end
+	local pool = threading.pool(1, double)
+	test.equal(assert(pool:run(21)):join(), 42)
+	pool:close()
+end)
+
 test.it("keeps pool worker upvalues and state", function()
 	local seen = 0
 	---@param delta number
