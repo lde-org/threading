@@ -25,6 +25,9 @@
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 #define EXPORT __attribute__((visibility("default")))
 #define MUTEX pthread_mutex_t
 #define COND pthread_cond_t
@@ -349,6 +352,33 @@ static void* worker_entry(void* arg)
 
 #endif
 
+/* A Lua state's FFI handle closes this library when the state is closed, and a worker may outlive
+ * every state that loaded it. The worker closes its own state -- and with it its own handle --
+ * before it returns through the code here, so the last close would unmap that code under it.
+ * Linux and Android link with `-z nodelete`; Windows and macOS have no such flag, so the library
+ * pins itself the first time it starts a thread. A copy linked into an executable pins the
+ * executable, which changes nothing. */
+static void pin_library(void)
+{
+#ifdef _WIN32
+	static volatile LONG pinned = 0;
+	if (InterlockedCompareExchange(&pinned, 1, 0) != 0) return;
+	HMODULE module = NULL;
+	GetModuleHandleExW(
+		GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+		(LPCWSTR)(void*)&pin_library,
+		&module
+	);
+#elif defined(__APPLE__)
+	static int pinned = 0;
+	if (__atomic_exchange_n(&pinned, 1, __ATOMIC_ACQ_REL) != 0) return;
+	Dl_info info;
+	if (dladdr((void*)&pin_library, &info) != 0 && info.dli_fname != NULL) {
+		dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+	}
+#endif
+}
+
 EXPORT threading_job* threading_start(const threading_api* api, const void* runner, size_t runner_len, const void* input, size_t input_len)
 {
 	threading_job* job = (threading_job*)calloc(1, sizeof(threading_job));
@@ -386,6 +416,7 @@ EXPORT threading_job* threading_start(const threading_api* api, const void* runn
 		free(job);
 		return NULL;
 	}
+	pin_library();
 	worker->job = job;
 	worker->api = *api;
 	COND_INIT(&worker->wake);
