@@ -101,6 +101,11 @@ typedef struct threading_channel {
 	int pending;
 	int waiters;
 	int refs;
+	/* The last timed wait on this channel ran out with nothing arriving. A channel polled on a
+	 * clock -- a loop that wakes every 20 ms and is rarely sent anything -- would otherwise spin
+	 * for a message on every wake, which costs far more than the wake itself. A wait that ends
+	 * with a message turns the spin back on, so a request/reply channel keeps its fast path. */
+	int idle;
 } threading_channel;
 #if defined(__x86_64__) || defined(__i386__)
 #define CPU_RELAX() __asm__ __volatile__("pause")
@@ -122,12 +127,16 @@ static void spin_for_message(threading_channel* c)
 
 static void wait_locked(threading_channel* c, long long ms)
 {
-	if (c->count == 0 && !c->closed && ms != 0) {
+	if (c->count == 0 && !c->closed && ms != 0 && !c->idle) {
 		MUTEX_UNLOCK(&c->lock);
 		spin_for_message(c);
 		MUTEX_LOCK(&c->lock);
 	}
-	if (c->count != 0 || c->closed || ms == 0) {
+	if (c->count != 0 || c->closed) {
+		c->idle = 0;
+		return;
+	}
+	if (ms == 0) {
 		return;
 	}
 	if (ms < 0) {
@@ -136,6 +145,7 @@ static void wait_locked(threading_channel* c, long long ms)
 			COND_WAIT(&c->wake, &c->lock);
 			c->waiters--;
 		}
+		c->idle = 0;
 		return;
 	}
 #ifdef _WIN32
@@ -149,6 +159,7 @@ static void wait_locked(threading_channel* c, long long ms)
 		SleepConditionVariableCS(&c->wake, &c->lock, (DWORD)((ULONGLONG)ms - spent));
 		c->waiters--;
 	}
+	c->idle = c->count == 0 && !c->closed;
 #else
 	struct timespec deadline;
 	clock_gettime(CLOCK_REALTIME, &deadline);
@@ -166,6 +177,7 @@ static void wait_locked(threading_channel* c, long long ms)
 			break;
 		}
 	}
+	c->idle = c->count == 0 && !c->closed;
 #endif
 
 }
