@@ -823,3 +823,59 @@ test.it("drains a closed channel when the worker starts taking afterwards", func
 	gate:push(true)
 	test.equal(worker:join(), 30)
 end)
+
+--- Whether no more than `count` threads are left within `milliseconds`.
+---@param count integer
+---@param milliseconds integer
+---@return boolean
+local function settlesTo(count, milliseconds)
+	for _ = 1, milliseconds / 5 do
+		if threading.workers() <= count then return true end
+		threading.sleep(5)
+	end
+	return threading.workers() <= count
+end
+
+test.it("gives an idle thread and its state back, and runs a later job on a new one", function()
+	-- Threads the tests before this one left idle are taken by these jobs, so that every thread
+	-- counted below starts waiting with the short idle time.
+	threading.idleAfter(50)
+	local taken = {}
+	for index = 1, threading.workers() + 1 do taken[index] = threading.spawn(slow, index) end
+	for index = 1, #taken do test.equal(assert(taken[index]):join(), index) end
+	test.truthy(settlesTo(0, 5000), "idle threads were kept")
+
+	test.equal(threading.spawn(double, 21):join(), 42)
+	local pool = threading.pool(2, double)
+	test.equal(pool:map(1, 10), 110)
+	pool:close()
+	test.truthy(settlesTo(0, 5000), "a closed pool's threads were kept")
+	threading.idleAfter(10000)
+end)
+
+test.it("keeps a thread's state for work that comes before its idle time is over", function()
+	threading.idleAfter(10000)
+	---@return number
+	local function calls()
+		local loaded = package.loaded --[[@as table<string, number>]]
+		local seen = loaded["threading.test.calls"] or 0
+		loaded["threading.test.calls"] = seen + 1
+		return seen + 1
+	end
+	test.equal(threading.spawn(calls):join(), 1)
+	threading.sleep(100)
+	test.equal(threading.spawn(calls):join(), 2)
+	test.equal(threading.workers(), 1)
+end)
+
+test.it("runs every job handed over as its thread's idle time runs out", function()
+	threading.idleAfter(1)
+	local total = 0
+	for index = 1, 400 do
+		total = total + threading.spawn(double, index):join()
+		if index % 2 == 0 then threading.sleep(1) end
+	end
+	test.equal(total, 400 * 401)
+	test.truthy(settlesTo(0, 5000), "threads were left behind")
+	threading.idleAfter(10000)
+end)

@@ -209,6 +209,84 @@ static COND pool_done_cond;
 static threading_worker* pool_idle_head;
 static int pool_idle_count;
 static int pool_cap;
+/* Workers alive, busy or idle. */
+static int pool_worker_count;
+/* How long a worker with nothing to do keeps its thread and its Lua state. The state holds every
+ * module its jobs loaded and the garbage they left, which is worth keeping for work that comes
+ * every few seconds and is memory held for nothing after that. */
+static int pool_idle_ms = 10000;
+/* The clock an idle worker's deadline is read from: one that a change of the wall clock does not
+ * move, where a condition variable can be told to wait on it. */
+#ifndef _WIN32
+#ifdef __APPLE__
+#define IDLE_CLOCK CLOCK_REALTIME
+#else
+#define IDLE_CLOCK CLOCK_MONOTONIC
+#endif
+#endif
+
+static int init_worker_wake(COND* wake)
+{
+#if defined(_WIN32)
+	COND_INIT(wake);
+	return 0;
+#elif defined(__APPLE__)
+	return COND_INIT(wake);
+#else
+	pthread_condattr_t attributes;
+	if (pthread_condattr_init(&attributes) != 0) {
+		return 1;
+	}
+	int failed = pthread_condattr_setclock(&attributes, IDLE_CLOCK) != 0 || pthread_cond_init(wake, &attributes) != 0;
+	pthread_condattr_destroy(&attributes);
+	return failed;
+#endif
+}
+
+/* Waits under pool_lock for a job to be handed to an idle worker, once and for the whole of its
+ * idle time: the thread does not wake in between. The job is what decides, not how the wait
+ * ended -- threading_start takes a worker off the idle list and gives it its job under the same
+ * lock, so a job that arrives as the time runs out is run, and a worker without one is still on
+ * the list for the caller to take off. */
+static void wait_for_job(threading_worker* worker)
+{
+	int ms = pool_idle_ms;
+#ifdef _WIN32
+	ULONGLONG started = GetTickCount64();
+	while (worker->job == NULL) {
+		ULONGLONG spent = GetTickCount64() - started;
+		if (spent >= (ULONGLONG)ms) {
+			return;
+		}
+		SleepConditionVariableCS(&worker->wake, &pool_lock, (DWORD)((ULONGLONG)ms - spent));
+	}
+#else
+	struct timespec deadline;
+	clock_gettime(IDLE_CLOCK, &deadline);
+	deadline.tv_sec += (time_t)(ms / 1000);
+	deadline.tv_nsec += (long)(ms % 1000) * 1000000L;
+	if (deadline.tv_nsec >= 1000000000L) {
+		deadline.tv_sec++;
+		deadline.tv_nsec -= 1000000000L;
+	}
+	while (worker->job == NULL) {
+		if (pthread_cond_timedwait(&worker->wake, &pool_lock, &deadline) == ETIMEDOUT) {
+			return;
+		}
+	}
+#endif
+}
+
+static void leave_idle_list(threading_worker* worker)
+{
+	threading_worker** link = &pool_idle_head;
+	while (*link != worker) {
+		link = &(*link)->next_idle;
+	}
+	*link = worker->next_idle;
+	worker->next_idle = NULL;
+	pool_idle_count--;
+}
 #ifdef _WIN32
 static INIT_ONCE pool_once = INIT_ONCE_STATIC_INIT;
 
@@ -358,10 +436,13 @@ static void worker_main(threading_worker* worker)
 			pool_idle_count++;
 			worker->next_idle = pool_idle_head;
 			pool_idle_head = worker;
-			while (worker->job == NULL) {
-				COND_WAIT(&worker->wake, &pool_lock);
-			}
+			wait_for_job(worker);
 			job = worker->job;
+			if (job == NULL) {
+				leave_idle_list(worker);
+				MUTEX_UNLOCK(&pool_lock);
+				break;
+			}
 			worker->job = NULL;
 			MUTEX_UNLOCK(&pool_lock);
 			continue;
@@ -374,6 +455,9 @@ static void worker_main(threading_worker* worker)
 	}
 	COND_DESTROY(&worker->wake);
 	free(worker);
+	MUTEX_LOCK(&pool_lock);
+	pool_worker_count--;
+	MUTEX_UNLOCK(&pool_lock);
 }
 
 #ifdef _WIN32
@@ -459,10 +543,10 @@ EXPORT threading_job* threading_start(const threading_api* api, const void* runn
 	pin_library();
 	worker->job = job;
 	worker->api = *api;
-	COND_INIT(&worker->wake);
-	int failed = 0;
+	int wake_failed = init_worker_wake(&worker->wake);
+	int failed = wake_failed;
 #ifdef _WIN32
-	HANDLE thread = CreateThread(NULL, 0, worker_entry, worker, 0, NULL);
+	HANDLE thread = failed ? NULL : CreateThread(NULL, 0, worker_entry, worker, 0, NULL);
 	if (thread == NULL) {
 		failed = 1;
 	} else {
@@ -470,7 +554,7 @@ EXPORT threading_job* threading_start(const threading_api* api, const void* runn
 	}
 #else
 	pthread_t thread;
-	if (pthread_create(&thread, NULL, worker_entry, worker) != 0) {
+	if (failed || pthread_create(&thread, NULL, worker_entry, worker) != 0) {
 		failed = 1;
 	} else {
 		pthread_detach(thread);
@@ -478,7 +562,9 @@ EXPORT threading_job* threading_start(const threading_api* api, const void* runn
 #endif
 
 	if (failed) {
-		COND_DESTROY(&worker->wake);
+		if (!wake_failed) {
+			COND_DESTROY(&worker->wake);
+		}
 		free(worker);
 		MUTEX_UNLOCK(&pool_lock);
 		free(job->runner);
@@ -486,8 +572,27 @@ EXPORT threading_job* threading_start(const threading_api* api, const void* runn
 		free(job);
 		return NULL;
 	}
+	pool_worker_count++;
 	MUTEX_UNLOCK(&pool_lock);
 	return job;
+}
+
+/* Sets how long a worker that runs out of work from now on keeps its state. */
+EXPORT void threading_idle_after(int milliseconds)
+{
+	call_pool_once();
+	MUTEX_LOCK(&pool_lock);
+	pool_idle_ms = milliseconds < 0 ? 0 : milliseconds;
+	MUTEX_UNLOCK(&pool_lock);
+}
+
+EXPORT int threading_worker_count(void)
+{
+	call_pool_once();
+	MUTEX_LOCK(&pool_lock);
+	int count = pool_worker_count;
+	MUTEX_UNLOCK(&pool_lock);
+	return count;
 }
 
 EXPORT int threading_done(threading_job* job)

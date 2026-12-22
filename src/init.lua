@@ -1353,6 +1353,19 @@ function threading.sleep(milliseconds)
 	sleepMs(max(0, floor(milliseconds)))
 end
 
+--- How long a thread that runs out of work keeps its Lua state before both are given back, for
+--- threads that finish a job from now on. Ten seconds unless this says otherwise.
+---@param milliseconds number
+function threading.idleAfter(milliseconds)
+	lib.threading_idle_after(max(0, floor(milliseconds)))
+end
+
+--- How many threads are alive in the process, running a job or waiting for one.
+---@return integer
+function threading.workers()
+	return lib.threading_worker_count()
+end
+
 local function freshEnv()
 	local registry = debug.getregistry()
 	local meta = registry["threading.envMeta"]

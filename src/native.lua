@@ -76,6 +76,8 @@ ffi.cdef [[
 	void* threading_shared_data(threading_shared* shared);
 	size_t threading_shared_size(threading_shared* shared);
 	void threading_sleep(unsigned int milliseconds);
+	void threading_idle_after(int milliseconds);
+	int threading_worker_count(void);
 ]]
 ---@return string
 local function findLibrary()

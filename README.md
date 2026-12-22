@@ -28,7 +28,8 @@ Arguments and upvalues are copied in, return values are copied out, and errors a
 `join`. Check `handle:done()` to poll from a frame loop without blocking. `require` works inside
 the thread.
 
-Spawning is cheap: finished threads and their Lua states are kept and reused. Each job gets a
+Spawning is cheap: finished threads and their Lua states are kept and reused, and given back after
+ten seconds without work (`threading.idleAfter(milliseconds)` changes that). Each job gets a
 fresh global table, so one job's globals never leak into the next. Loaded modules stay loaded.
 
 ## Pools
