@@ -99,6 +99,8 @@ typedef struct threading_job {
 	int channel_count;
 	struct threading_shared** shared;
 	int shared_count;
+	int instance; /* Runs it, in a browser: see "Apart". */
+	struct threading_job* next_apart;
 } threading_job;
 
 typedef struct threading_message {
@@ -127,6 +129,13 @@ typedef struct threading_channel {
 	 * for a message on every wake, which costs far more than the wake itself. A wait that ends
 	 * with a message turns the spin back on, so a request/reply channel keeps its fast path. */
 	int idle;
+#ifdef __EMSCRIPTEN__
+	/* The number both ends of a channel to another instance know it by, or 0: see "Apart". What is
+	 * pushed goes there. */
+	int link;
+	int instance;
+	struct threading_channel* next_link;
+#endif
 } threading_channel;
 #if defined(__x86_64__) || defined(__i386__)
 #define CPU_RELAX() __asm__ __volatile__("pause")
@@ -502,6 +511,10 @@ EXPORT int threading_wait_begin(int kind, void* what, double milliseconds, int i
 		current->wait = wait;
 		return 1;
 	}
+	if (kind == WAIT_JOB && ((const threading_job*)what)->instance != 0) {
+		/* Its answer only arrives between two frames. */
+		return 2;
+	}
 	while (!is_over(&wait)) {
 		if (!run_one() && wait.until < 0) {
 			/* Every thread waits. One of them may only wait for the time. */
@@ -515,6 +528,19 @@ EXPORT int threading_wait_begin(int kind, void* what, double milliseconds, int i
 		}
 	}
 	return 0;
+}
+
+/* Milliseconds until a thread has something to do. Negative: not before a message arrives. */
+EXPORT double threading_next(void)
+{
+	double next = -1, now = now_ms();
+	for (threading_worker* worker = workers; worker != NULL; worker = worker->next) {
+		double until = worker->job == NULL ? worker->idle_until : is_over(&worker->wait) ? now : worker->wait.until;
+		if (until >= 0 && (next < 0 || until - now < next)) {
+			next = until > now ? until - now : 0;
+		}
+	}
+	return next;
 }
 
 EXPORT int threading_is_thread(void)
@@ -1082,15 +1108,36 @@ EXPORT void threading_channel_unref(threading_channel* c)
 	free(c);
 }
 
+#ifdef __EMSCRIPTEN__
+static void close_apart(threading_channel* c);
+#endif
+
 EXPORT void threading_channel_close(threading_channel* c)
 {
+#ifdef __EMSCRIPTEN__
+	if (c->link != 0) {
+		close_apart(c);
+	}
+#endif
 	MUTEX_LOCK(&c->lock);
 	ATOMIC_SET(&c->closed, 1);
 	COND_WAKE(&c->wake);
 	MUTEX_UNLOCK(&c->lock);
 }
 
+#ifdef __EMSCRIPTEN__
+static int push_apart(threading_channel* c, const void* data, size_t len);
+static int threading_push_here(threading_channel* c, const void* data, size_t len);
+
 EXPORT int threading_channel_push(threading_channel* c, const void* data, size_t len)
+{
+	return c->link != 0 ? push_apart(c, data, len) : threading_push_here(c, data, len);
+}
+
+static int threading_push_here(threading_channel* c, const void* data, size_t len)
+#else
+EXPORT int threading_channel_push(threading_channel* c, const void* data, size_t len)
+#endif
 {
 	threading_message* m = (threading_message*)malloc(sizeof(threading_message) + len);
 	if (m == NULL) {
@@ -1498,3 +1545,205 @@ EXPORT void threading_sleep(unsigned int milliseconds)
 #endif
 
 }
+
+#ifdef __EMSCRIPTEN__
+/* Apart.
+ *
+ * A thread that shares nothing but channels can run in another instance of the program, on a real
+ * thread of the browser: a worker. Each end of such a channel is a channel of its own, which only the
+ * other end pushes into. A message between instances is its kind, the link it is about, and bytes.
+ * There the first message starts the job as a thread like any other. */
+extern __attribute__((weak)) void web_send(int instance, const void* data, int size);
+extern __attribute__((weak)) const char* web_receive(int instance, int* size);
+extern __attribute__((weak)) void web_worker_end(int instance);
+
+enum { APART_START, APART_PUSH, APART_CLOSE, APART_OUTPUT, APART_ERROR };
+
+static threading_channel* links;
+static threading_job* apart_jobs;
+static int last_link;
+
+static void send_apart(int instance, int kind, int link, const void* data, size_t len)
+{
+	int* message = (int*)malloc(8 + len);
+	if (message == NULL) {
+		return;
+	}
+	message[0] = kind;
+	message[1] = link;
+	if (len > 0) {
+		memcpy(message + 2, data, len);
+	}
+	web_send(instance, message, (int)(8 + len));
+	free(message);
+}
+
+static int push_apart(threading_channel* c, const void* data, size_t len)
+{
+	if (c->closed) {
+		return 1;
+	}
+	send_apart(c->instance, APART_PUSH, c->link, data, len);
+	return 0;
+}
+
+static void close_apart(threading_channel* c)
+{
+	if (!c->closed) {
+		send_apart(c->instance, APART_CLOSE, c->link, NULL, 0);
+	}
+}
+
+/* The end of a link here. It is made by whoever needs it first: messages may come before the thread
+ * that reads them has begun. The list holds a reference. */
+EXPORT threading_channel* threading_linked(int instance, int link)
+{
+	for (threading_channel* c = links; c != NULL; c = c->next_link) {
+		if (c->link == link && c->instance == instance) {
+			return c;
+		}
+	}
+	threading_channel* c = make_channel(0, 0);
+	if (c != NULL) {
+		c->link = link;
+		c->instance = instance;
+		c->next_link = links;
+		links = c;
+	}
+	return c;
+}
+
+EXPORT int threading_is_linked(const threading_channel* c)
+{
+	return c->link != 0;
+}
+
+/* Turns a channel into one end of a link, for a thread that is about to be started. */
+EXPORT int threading_link(threading_channel* c, int instance)
+{
+	if (c->link != 0 || c->slots != NULL || c->count > 0) {
+		return 0;
+	}
+	c->link = ++last_link;
+	c->instance = instance;
+	c->next_link = links;
+	links = c;
+	c->refs++;
+	return c->link;
+}
+
+EXPORT threading_job* threading_start_apart(int instance, const void* runner, size_t runner_len, const void* input, size_t input_len)
+{
+	threading_job* job = (threading_job*)calloc(1, sizeof(threading_job));
+	if (job == NULL) {
+		return NULL;
+	}
+	job->instance = instance;
+	job->next_apart = apart_jobs;
+	apart_jobs = job;
+	char* start = (char*)malloc(runner_len + input_len + 1);
+	if (start != NULL) {
+		memcpy(start, runner, runner_len);
+		memcpy(start + runner_len, input, input_len);
+		send_apart(instance, APART_START, (int)runner_len, start, runner_len + input_len);
+		free(start);
+	}
+	return job;
+}
+
+static int threading_push_here(threading_channel* c, const void* data, size_t len);
+
+/* Its channels have no other end any more. */
+static void end_apart(int instance)
+{
+	threading_channel** link = &links;
+	while (*link != NULL) {
+		threading_channel* c = *link;
+		if (c->instance == instance) {
+			*link = c->next_link;
+			c->closed = 1;
+			threading_channel_unref(c);
+		} else {
+			link = &c->next_link;
+		}
+	}
+	web_worker_end(instance);
+}
+
+static void finish_apart(threading_job* job, int kind, const char* data, size_t len)
+{
+	threading_job** link = &apart_jobs;
+	while (*link != job) {
+		link = &(*link)->next_apart;
+	}
+	*link = job->next_apart;
+	if (kind == APART_OUTPUT) {
+		set_text(&job->output, &job->output_len, data, len);
+	} else {
+		set_text(&job->error, &job->error_len, data, len);
+	}
+	end_apart(job->instance);
+	job->done = 1;
+	if (job->detached) {
+		release_detached(job);
+	}
+}
+
+static threading_job* receive_from(int instance, threading_job* job)
+{
+	int size = 0;
+	const char* data;
+	while ((data = web_receive(instance, &size)) != NULL) {
+		if (size < 8) {
+			continue;
+		}
+		int kind = ((const int*)data)[0], link = ((const int*)data)[1];
+		size_t len = (size_t)size - 8;
+		data += 8;
+		if (kind == APART_START) {
+			job = threading_start(NULL, data, (size_t)link, data + link, len - (size_t)link);
+		} else if (kind == APART_PUSH || kind == APART_CLOSE) {
+			threading_channel* c = threading_linked(instance, link);
+			if (c != NULL && kind == APART_PUSH) {
+				threading_push_here(c, data, len);
+			} else if (c != NULL) {
+				c->closed = 1;
+			}
+		} else {
+			finish_apart(job, kind, data, len);
+			return NULL;
+		}
+	}
+	if (size == -2) {
+		finish_apart(job, APART_ERROR, "the worker has ended", 20);
+	}
+	return job;
+}
+
+/* What the jobs which run apart have sent. */
+EXPORT void threading_receive(void)
+{
+	threading_job* next;
+	for (threading_job* job = apart_jobs; job != NULL; job = next) {
+		next = job->next_apart;
+		receive_from(job->instance, job);
+	}
+}
+
+/* The same for such a job itself, with the turns of its threads. 0 when it has ended. */
+EXPORT int threading_serve(void)
+{
+	static threading_job* job;
+	job = receive_from(0, job);
+	threading_run(20);
+	if (job == NULL || !job->done) {
+		return 1;
+	}
+	if (job->error_len > 0) {
+		send_apart(0, APART_ERROR, 0, job->error, job->error_len);
+	} else {
+		send_apart(0, APART_OUTPUT, 0, job->output, job->output_len);
+	}
+	return 0;
+}
+#endif

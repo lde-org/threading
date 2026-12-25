@@ -38,8 +38,11 @@ local sharedFree = lib.threading_shared_free
 local sharedData = lib.threading_shared_data
 local sharedSize = lib.threading_shared_size
 local sleepMs = lib.threading_sleep
+---@type { instance: (fun(): integer?), giveFile: fun(instance: integer, path: string): boolean, isInstance: fun(): boolean }?
+local browser
 if jit.arch == "wasm32" then
 	local web = require("threading.web")
+	browser = web
 	local waiting = web.functions(lib)
 	joinJob, sleepMs, channelWait = waiting.join, waiting.sleep, waiting.wait
 	channelPopWait, channelPopWaitSlot = waiting.popWait, waiting.popWaitSlot
@@ -252,6 +255,10 @@ end
 ---@type ffi.ptr<threading_channel>[]
 local pendingChannels = {}
 local pendingChannelCount = 0
+-- The browser's instance the code being written is for: it is told a channel's link, as an address
+-- means nothing there.
+---@type integer?
+local instanceFor
 local function clearPendingChannels()
 	for index = 1, pendingChannelCount do
 		pendingChannels[index] = nil
@@ -303,6 +310,13 @@ local function writeEntry(value, label)
 		if getmetatable(value) == Channel then
 			local record = value.ptr
 			assert(record ~= nil, label .. " is a closed channel")
+			if instanceFor ~= nil then
+				local link = lib.threading_link(record, instanceFor) --[[@as integer]]
+				assert(link ~= 0, label .. " is a channel that is typed, in use, or handed to another thread")
+				wEncode(writer, 3)
+				wEncode(writer, link)
+				return
+			end
 			wEncode(writer, 1)
 			wEncode(writer, expectString(value.addr))
 			notePendingChannel(record)
@@ -311,6 +325,7 @@ local function writeEntry(value, label)
 		if getmetatable(value) == Shared then
 			local record = value.ptr
 			assert(record ~= nil, label .. " is released shared memory")
+			assert(instanceFor == nil, label .. " is shared memory, and an isolated thread shares none")
 			wEncode(writer, 2)
 			wEncode(writer, addressOf(record))
 			wEncode(writer, addressOf(ffi.cast("threading_shared*", value:pointer())))
@@ -455,6 +470,14 @@ function threading.channelFromAddress(address)
 	return channel
 end
 
+--- This side's end of a channel an isolated thread was handed.
+---@param link integer
+function threading._linked(link)
+	local pointer = lib.threading_linked(0, link) --[[@as ffi.ptr<threading_channel>?]]
+	assert(pointer ~= nil, "threading: out of memory")
+	return threading.channelFromAddress(addressOf(pointer))
+end
+
 function Channel:address()
 	return assert(self.ptr ~= nil, "threading: a closed channel has no address") and self.addr
 end
@@ -542,6 +565,8 @@ function Channel:push(...)
 	for index = 1, count do
 		writeEntry(select(index, ...), "a message")
 	end
+	assert(pendingSharedCount + pendingChannelCount == 0 or browser == nil or lib.threading_is_linked(pointer) == 0,
+		"threading: neither channels nor shared memory reach an isolated thread in a message")
 	refPendingShared()
 	refPendingChannels()
 	local bytes, length = wRef(writer)
@@ -716,6 +741,9 @@ local function decode(kind, value)
 	if kind == 1 then
 		return require("threading").channelFromAddress(value)
 	end
+	if kind == 3 then
+		return require("threading")._linked(value)
+	end
 	if kind == 2 then
 		local lib = require("ffi")
 		local slot = registry["threading.sharedSlot"]
@@ -879,6 +907,7 @@ end
 ---@field private shared string[]?
 ---@field private channels string[]?
 ---@field private detached boolean?
+---@field private instance integer?
 local Handle = {}
 Handle.__index = Handle
 function Handle:done()
@@ -977,17 +1006,23 @@ function Handle:detach()
 	end
 end
 
+---@return string
+local function runnerCode()
+	local runner = runnerDump
+	if runner == nil then
+		runner = string.dump(assert(load(RUNNER, "=threading.runner")))
+		runnerDump = runner
+	end
+	return runner
+end
+
 ---@generic A..., R...
 ---@param fn fun(...: A...): R...
 ---@param ... A...
 ---@return threading.Handle<R...>
 function threading.spawn(fn, ...)
 	collectPins()
-	local runner = runnerDump
-	if runner == nil then
-		runner = string.dump(assert(load(RUNNER, "=threading.runner")))
-		runnerDump = runner
-	end
+	local runner = runnerCode()
 	local ok, err = pcall(writeCode, fn, ...)
 	if not ok then
 		clearPendingShared()
@@ -1022,6 +1057,46 @@ function threading.spawn(fn, ...)
 	clearPendingShared()
 	clearPendingChannels()
 	return setmetatable({ job = job, shared = shared, channels = channels }, Handle)
+end
+
+--- Like `spawn`, for a thread that shares nothing with the program but the untyped channels it is
+--- handed: no shared memory and no pointers, and of each channel one side only pushes and the other
+--- only takes. In a browser such a thread gets a real one, in an instance of the app of its own, and
+--- goes on while the page is busy. It sees the files `Handle:giveFile` gave it and no others there.
+--- Its answer arrives between two frames, so join it once it is `done`.
+---@generic A..., R...
+---@param fn fun(...: A...): R...
+---@param ... A...
+---@return threading.Handle<R...> handle
+---@return boolean isApart # Whether it has memory of its own
+function threading.isolate(fn, ...)
+	local instance = browser ~= nil and browser.instance() or nil
+	if instance == nil then return threading.spawn(fn, ...), false end
+	instanceFor = instance
+	local ok, err = pcall(writeCode, fn, ...)
+	instanceFor = nil
+	if not ok then
+		ffi.C.web_worker_end(instance)
+		error("a thread's upvalues cannot be copied to it: " .. tostring(err), 2)
+	end
+	local runner = runnerCode()
+	local bytes, length = wRef(writer)
+	local job = lib.threading_start_apart(instance, runner, #runner, bytes, length) --[[@as ffi.ptr<threading_job>?]]
+	assert(job ~= nil, "threading: out of memory")
+	return setmetatable({ job = job, instance = instance }, Handle), true
+end
+
+--- Whether this thread, or the one that spawned it, was isolated and has memory of its own.
+---@return boolean
+function threading.isApart()
+	return browser ~= nil and browser.isInstance()
+end
+
+--- Lets an isolated thread read a file, before what is pushed to it next. Every other thread can anyway.
+---@param path string
+function Handle:giveFile(path)
+	local instance = self.instance
+	if instance ~= nil and browser ~= nil and self.job ~= nil then browser.giveFile(instance, path) end
 end
 
 ---@generic A...

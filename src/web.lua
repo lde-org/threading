@@ -9,6 +9,13 @@ ffi.cdef [[
 	int threading_wait_begin(int kind, void *what, double milliseconds, int is_yieldable);
 	int threading_is_thread(void);
 	int threading_channel_push_rest(threading_channel *channel, const void *data, int from, int count);
+	double threading_next(void);
+	threading_channel *threading_linked(int instance, int link);
+	int threading_link(threading_channel *channel, int instance);
+	int threading_is_linked(const threading_channel *channel);
+	threading_job *threading_start_apart(int instance, const void *runner, size_t runner_len, const void *input, size_t input_len);
+	void threading_receive(void);
+	int threading_serve(void);
 ]]
 
 local MESSAGE, ROOM, JOB, TIME = 1, 2, 3, 4
@@ -94,10 +101,47 @@ function web.runBetweenFrames(lib)
 	local poll, now = host.poll, host.now
 	local started = now()
 	function host.poll()
+		lib.threading_receive()
 		lib.threading_run(math.max(LEAST, FRAME - (now() - started)))
 		poll()
 		started = now()
 	end
+end
+
+-- What an instance for one thread runs: it serves that until it is over.
+local SERVE = [[
+local C = require("ffi").C
+local web = require("web")
+local lib = require("threading.native").lib
+local poll = web.poll
+require("threading")
+while lib.threading_serve() ~= 0 do
+	C.web_sleep(lib.threading_next())
+	poll()
+end
+]]
+
+--- Another instance of the app, for a thread of its own.
+---@return integer? instance # None if this browser or host has no such thing
+function web.instance()
+	require("web")
+	local ok, instance = pcall(function() return ffi.C.web_worker(SERVE, #SERVE) end)
+	return ok and instance ~= 0 and instance or nil
+end
+
+---@return boolean
+function web.isInstance()
+	require("web")
+	local ok, is = pcall(function() return ffi.C.web_isworker() end)
+	return ok and is ~= 0
+end
+
+--- Lets an instance read a file here.
+---@param instance integer
+---@param path string
+---@return boolean
+function web.giveFile(instance, path)
+	return ffi.C.web_worker_file(instance, path) ~= 0
 end
 
 return web

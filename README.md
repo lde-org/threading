@@ -178,3 +178,17 @@ Run it yourself: `bash benchmarks/compare/run.sh`.
 
 The same code works in a [web app](https://lde.sh). A page has one real thread, so the threads take
 turns between two frames instead: the page stays smooth, but the work doesn't get faster.
+
+For work that must go on while the page is busy, such as playing sound, use `threading.isolate` in place
+of `threading.spawn`. In a browser it runs in a Web Worker, on a thread of its own, and shares nothing but
+the untyped channels it is handed. Each of those goes one way: one side pushes and the other takes.
+
+```lua
+local commands, events = threading.channel(), threading.channel()
+local handle, isApart = threading.isolate(function() require("app.sound").run(commands, events) end)
+handle:giveFile("/files/song.opus") -- it sees no other files of the page
+commands:push({ play = "/files/song.opus" })
+```
+
+`isApart` is false where it's a thread like any other: on every other system, and in browsers that can't
+do this.
