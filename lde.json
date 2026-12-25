@@ -1,7 +1,7 @@
 {
 	"name": "threading",
 	"description": "Threads for LuaJIT: functions run on threads of their own, in Lua states of their own",
-	"version": "0.3.4",
+	"version": "0.3.5",
 	"dependencies": {},
 	"features": {
 		"android": ["threading.android"],
