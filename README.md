@@ -173,3 +173,8 @@ Run it yourself: `bash benchmarks/compare/run.sh`.
 - A reused thread keeps its loaded modules, the registry and JIT settings between jobs. Only
   globals start fresh.
 - On Android, enable the `android` feature: the Lua runtime lives in the app's `libmain.so`.
+
+## In a browser
+
+The same code works in a [web app](https://lde.sh). A page has one real thread, so the threads take
+turns between two frames instead: the page stays smooth, but the work doesn't get faster.

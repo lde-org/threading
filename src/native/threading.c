@@ -21,6 +21,27 @@
 #define ATOMIC_LOAD(p) InterlockedCompareExchange((volatile LONG*)(p), 0, 0)
 #define ATOMIC_INC(p) InterlockedIncrement((volatile LONG*)(p))
 #define ATOMIC_DEC(p) InterlockedDecrement((volatile LONG*)(p))
+#elif defined(__EMSCRIPTEN__)
+/* A page has one thread, so its threads take turns on it: see "Turns" below. Nothing else runs
+ * while one of these functions does. */
+#include <time.h>
+#include <unistd.h>
+#define EXPORT __attribute__((visibility("default")))
+#define MUTEX char
+#define COND char
+#define MUTEX_INIT(m) ((void)(m))
+#define MUTEX_DESTROY(m) ((void)(m))
+#define MUTEX_LOCK(m) ((void)(m))
+#define MUTEX_UNLOCK(m) ((void)(m))
+#define COND_INIT(c) ((void)(c), 0)
+#define COND_WAIT(c, m) ((void)(m))
+#define COND_SIGNAL(c) ((void)(c))
+#define COND_WAKE(c) ((void)(c))
+#define COND_DESTROY(c) ((void)(c))
+#define ATOMIC_SET(p, v) (*(p) = (v))
+#define ATOMIC_LOAD(p) (*(p))
+#define ATOMIC_INC(p) (++*(p))
+#define ATOMIC_DEC(p) (--*(p))
 #else
 #include <pthread.h>
 #include <time.h>
@@ -125,6 +146,14 @@ static void spin_for_message(threading_channel* c)
 	}
 }
 
+#ifdef __EMSCRIPTEN__
+/* The Lua side has waited already, where it could give its turn away. */
+static void wait_locked(threading_channel* c, long long ms)
+{
+	(void)c;
+	(void)ms;
+}
+#else
 static void wait_locked(threading_channel* c, long long ms)
 {
 	if (c->count == 0 && !c->closed && ms != 0 && !c->idle) {
@@ -182,6 +211,8 @@ static void wait_locked(threading_channel* c, long long ms)
 
 }
 
+#endif
+
 typedef struct threading_owner {
 	MUTEX lock;
 	struct threading_shared* zero_head;
@@ -197,6 +228,346 @@ typedef struct threading_shared {
 	struct threading_shared* next_zero;
 } threading_shared;
 
+static char* copy_bytes(const void* src, size_t len)
+{
+	char* out = (char*)malloc(len ? len : 1);
+	if (out != NULL && len > 0) {
+		memcpy(out, src, len);
+	}
+	return out;
+}
+
+static void set_text(char** dst, size_t* dst_len, const char* text, size_t len)
+{
+	char* copy = copy_bytes(text, len);
+	if (copy != NULL) {
+		free(*dst);
+		*dst = copy;
+		*dst_len = len;
+	}
+}
+
+#ifdef __EMSCRIPTEN__
+/* Turns.
+ *
+ * Every thread has a Lua state of its own, as on other systems, and runs in a coroutine of it. A
+ * thread that waits yields and says what for; one that computes is made to yield by a hook that
+ * counts instructions. The page's program gives them time between its frames with threading_run,
+ * and whenever it waits for one itself.
+ *
+ * A call into C is never interrupted: a long one holds up the page. */
+
+/* Declared here, since other systems find these at run time. */
+typedef struct lua_Debug lua_Debug;
+typedef struct luaL_Reg {
+	const char* name;
+	lua_cfunc func;
+} luaL_Reg;
+extern lua_State* luaL_newstate(void);
+extern void luaL_openlibs(lua_State* L);
+extern int luaL_loadbufferx(lua_State* L, const char* data, size_t size, const char* name, const char* mode);
+extern void luaL_register(lua_State* L, const char* name, const luaL_Reg* list);
+extern void lua_close(lua_State* L);
+extern lua_State* lua_newthread(lua_State* L);
+extern int lua_resume(lua_State* L, int count);
+extern int lua_yield(lua_State* L, int count);
+extern int lua_isyieldable(lua_State* L);
+extern int lua_sethook(lua_State* L, void (*hook)(lua_State*, lua_Debug*), int mask, int count);
+extern void lua_settop(lua_State* L, int index);
+extern void lua_setfield(lua_State* L, int index, const char* name);
+extern void lua_getfield(lua_State* L, int index, const char* name);
+extern void lua_pushlstring(lua_State* L, const char* data, size_t size);
+extern const char* lua_tolstring(lua_State* L, int index, size_t* size);
+#define LUA_YIELD 1
+#define LUA_MASKCOUNT 8
+#define LUA_GLOBALSINDEX (-10002)
+#define LUA_REGISTRYINDEX (-10000)
+
+/* The modules of the app that are written in C: the web host's list. */
+extern __attribute__((weak)) const luaL_Reg web_modules[];
+
+/* How long a turn is, and how many instructions pass between two looks at the clock. */
+#define TURN_MS 3.0
+#define HOOK_COUNT 1000
+
+enum { WAIT_NOTHING, WAIT_MESSAGE, WAIT_ROOM, WAIT_JOB, WAIT_TIME };
+
+typedef struct threading_wait {
+	int kind;
+	void* what; /* The channel or the job. */
+	double until; /* When it is over anyway. Negative: never. */
+} threading_wait;
+
+typedef struct threading_worker {
+	threading_job* job; /* None while it is idle. */
+	lua_State* L;
+	lua_State* co; /* Runs the job. */
+	threading_wait wait;
+	double idle_until;
+	int is_running;
+	struct threading_worker* next;
+} threading_worker;
+
+static MUTEX pool_lock;
+static threading_worker* workers;
+static threading_worker* current;
+static double turn_end;
+static int pool_worker_count;
+static double pool_idle_ms = 10000;
+
+static double now_ms(void)
+{
+	struct timespec time;
+	clock_gettime(CLOCK_MONOTONIC, &time);
+	return (double)time.tv_sec * 1000.0 + (double)time.tv_nsec / 1e6;
+}
+
+static int is_over(const threading_wait* wait)
+{
+	const threading_channel* c = (const threading_channel*)wait->what;
+	switch (wait->kind) {
+	case WAIT_NOTHING: return 1;
+	case WAIT_MESSAGE: if (c->count > 0 || c->closed) return 1; break;
+	case WAIT_ROOM: if (c->count < c->capacity || c->closed) return 1; break;
+	case WAIT_JOB: if (((const threading_job*)wait->what)->done) return 1; break;
+	}
+	return wait->until >= 0 && now_ms() >= wait->until;
+}
+
+static void on_count(lua_State* L, lua_Debug* info)
+{
+	(void)info;
+	/* Not out of a coroutine of the thread's own, nor through a C function. */
+	if (current != NULL && L == current->co && now_ms() >= turn_end && lua_isyieldable(L)) {
+		lua_yield(L, 0);
+	}
+}
+
+EXPORT void threading_channel_unref(struct threading_channel* c);
+EXPORT void threading_shared_unref(struct threading_shared* record);
+EXPORT void threading_job_free(threading_job* job);
+
+/* A detached job's end: nobody joins it, so the worker gives back what join would have. */
+static void release_detached(threading_job* job)
+{
+	for (int index = 0; index < job->channel_count; ++index) {
+		threading_channel_unref(job->channels[index]);
+	}
+	for (int index = 0; index < job->shared_count; ++index) {
+		threading_shared_unref(job->shared[index]);
+	}
+	threading_job_free(job);
+}
+
+
+static void drop_worker(threading_worker* worker)
+{
+	threading_worker** link = &workers;
+	while (*link != worker) {
+		link = &(*link)->next;
+	}
+	*link = worker->next;
+	if (worker->L != NULL) {
+		lua_close(worker->L);
+	}
+	free(worker);
+	pool_worker_count--;
+}
+
+static void begin_job(threading_worker* worker)
+{
+	threading_job* job = worker->job;
+	lua_State* L = worker->L;
+	if (L == NULL) {
+		L = worker->L = luaL_newstate();
+		if (L == NULL) {
+			set_text(&job->error, &job->error_len, "could not create a Lua state", 28);
+			return;
+		}
+		luaL_openlibs(L);
+		if (web_modules != NULL) {
+			lua_getfield(L, LUA_GLOBALSINDEX, "package");
+			lua_getfield(L, -1, "preload");
+			luaL_register(L, NULL, web_modules);
+		}
+		lua_sethook(L, on_count, LUA_MASKCOUNT, HOOK_COUNT);
+	}
+	lua_settop(L, 0);
+	worker->co = lua_newthread(L);
+	/* The Lua side has to know it, and it is not collected there. */
+	lua_setfield(L, LUA_REGISTRYINDEX, "threading.thread");
+}
+
+/* One turn of a thread. */
+static void step(threading_worker* worker)
+{
+	threading_job* job = worker->job;
+	threading_worker* before = current;
+	double before_end = turn_end;
+	int count = 0, status = 0;
+	worker->is_running = 1;
+	worker->wait.kind = WAIT_NOTHING;
+	if (worker->co == NULL) {
+		begin_job(worker);
+		if (worker->co != NULL) {
+			status = luaL_loadbufferx(worker->co, job->runner, job->runner_len, "=threading", NULL);
+			lua_pushlstring(worker->co, job->input, job->input_len);
+			count = 1;
+		}
+	}
+	if (worker->co != NULL) {
+		current = worker;
+		turn_end = now_ms() + TURN_MS;
+		if (status == 0) {
+			status = lua_resume(worker->co, count);
+		} else {
+			lua_settop(worker->co, 1); /* The message of the loader. */
+		}
+		current = before;
+		turn_end = before_end;
+		worker->is_running = 0;
+		if (status == LUA_YIELD) {
+			return;
+		}
+		size_t len = 0;
+		const char* text = lua_tolstring(worker->co, -1, &len);
+		if (status != 0) {
+			set_text(&job->error, &job->error_len, text ? text : "unknown error", text ? len : 13);
+		} else {
+			set_text(&job->output, &job->output_len, text ? text : "", text ? len : 0);
+		}
+		worker->co = NULL;
+		lua_settop(worker->L, 0);
+	}
+	worker->is_running = 0;
+	worker->job = NULL;
+	worker->idle_until = now_ms() + pool_idle_ms;
+	job->done = 1;
+	if (job->detached) {
+		release_detached(job);
+	}
+	if (worker->L == NULL) {
+		drop_worker(worker);
+	}
+}
+
+/* Gives a turn to the next thread that has something to do. 0 if none has. */
+static int run_one(void)
+{
+	threading_worker* worker = workers;
+	while (worker != NULL) {
+		threading_worker* next = worker->next;
+		if (worker->job == NULL) {
+			if (now_ms() >= worker->idle_until) {
+				drop_worker(worker);
+			}
+		} else if (!worker->is_running && is_over(&worker->wait)) {
+			/* To the end of the line. */
+			threading_worker** link = &workers;
+			while (*link != worker) {
+				link = &(*link)->next;
+			}
+			*link = worker->next;
+			while (*link != NULL) {
+				link = &(*link)->next;
+			}
+			*link = worker;
+			worker->next = NULL;
+			step(worker);
+			return 1;
+		}
+		worker = next;
+	}
+	return 0;
+}
+
+/* Gives turns to threads for a time, or until none has anything to do. */
+EXPORT void threading_run(double milliseconds)
+{
+	double end = now_ms() + milliseconds;
+	while (run_one() && now_ms() < end) {
+	}
+}
+
+/* Whether the caller is a thread that can give its turn away: `L` is the coroutine it is in. Then
+ * it has to yield, and goes on when the wait is over. If it is not, others have had their turns
+ * until it was. */
+EXPORT int threading_wait_begin(int kind, void* what, double milliseconds, int is_yieldable)
+{
+	threading_wait wait = { kind, what, milliseconds < 0 ? -1.0 : now_ms() + milliseconds };
+	if (is_over(&wait)) {
+		return 0;
+	}
+	if (current != NULL && is_yieldable) {
+		current->wait = wait;
+		return 1;
+	}
+	while (!is_over(&wait)) {
+		if (!run_one() && wait.until < 0) {
+			/* Every thread waits. One of them may only wait for the time. */
+			int has_timer = 0;
+			for (threading_worker* worker = workers; worker != NULL; worker = worker->next) {
+				has_timer |= worker->job != NULL && !worker->is_running && worker->wait.until >= 0;
+			}
+			if (!has_timer) {
+				return 2;
+			}
+		}
+	}
+	return 0;
+}
+
+EXPORT int threading_is_thread(void)
+{
+	return current != NULL;
+}
+
+EXPORT threading_job* threading_start(const threading_api* api, const void* runner, size_t runner_len, const void* input, size_t input_len)
+{
+	(void)api;
+	threading_job* job = (threading_job*)calloc(1, sizeof(threading_job));
+	if (job == NULL) {
+		return NULL;
+	}
+	job->runner = copy_bytes(runner, runner_len);
+	job->runner_len = runner_len;
+	job->input = copy_bytes(input, input_len);
+	job->input_len = input_len;
+	/* The one that was busy last, so that the others can go. */
+	threading_worker* worker = NULL;
+	for (threading_worker* other = workers; other != NULL; other = other->next) {
+		if (other->job == NULL && (worker == NULL || other->idle_until > worker->idle_until)) {
+			worker = other;
+		}
+	}
+	if (worker == NULL && job->runner != NULL && job->input != NULL) {
+		worker = (threading_worker*)calloc(1, sizeof(threading_worker));
+		if (worker != NULL) {
+			worker->next = workers;
+			workers = worker;
+			pool_worker_count++;
+		}
+	}
+	if (worker == NULL || job->runner == NULL || job->input == NULL) {
+		threading_job_free(job);
+		return NULL;
+	}
+	worker->job = job;
+	worker->wait.kind = WAIT_NOTHING;
+	return job;
+}
+
+EXPORT void threading_idle_after(int milliseconds)
+{
+	pool_idle_ms = milliseconds < 0 ? 0 : milliseconds;
+}
+
+EXPORT int threading_worker_count(void)
+{
+	return pool_worker_count;
+}
+
+#else
 typedef struct threading_worker {
 	threading_job* job;
 	threading_api api;
@@ -338,25 +709,6 @@ static void init_pool(void)
 	pool_cap = cpu_count();
 	if (pool_cap < 1) {
 		pool_cap = 1;
-	}
-}
-
-static char* copy_bytes(const void* src, size_t len)
-{
-	char* out = (char*)malloc(len ? len : 1);
-	if (out != NULL && len > 0) {
-		memcpy(out, src, len);
-	}
-	return out;
-}
-
-static void set_text(char** dst, size_t* dst_len, const char* text, size_t len)
-{
-	char* copy = copy_bytes(text, len);
-	if (copy != NULL) {
-		free(*dst);
-		*dst = copy;
-		*dst_len = len;
 	}
 }
 
@@ -595,6 +947,8 @@ EXPORT int threading_worker_count(void)
 	return count;
 }
 
+#endif
+
 EXPORT int threading_done(threading_job* job)
 {
 	return ATOMIC_LOAD(&job->done) != 0;
@@ -602,11 +956,15 @@ EXPORT int threading_done(threading_job* job)
 
 EXPORT void threading_join(threading_job* job)
 {
+#ifdef __EMSCRIPTEN__
+	(void)job; /* As wait_locked. */
+#else
 	MUTEX_LOCK(&pool_lock);
 	while (ATOMIC_LOAD(&job->done) == 0) {
 		COND_WAIT(&pool_done_cond, &pool_lock);
 	}
 	MUTEX_UNLOCK(&pool_lock);
+#endif
 }
 
 EXPORT void threading_job_free(threading_job* job)
@@ -905,6 +1263,12 @@ EXPORT int threading_channel_push_many(threading_channel* c, const void* data, i
 	int pushed = 0;
 	while (pushed < count) {
 		MUTEX_LOCK(&c->lock);
+#ifdef __EMSCRIPTEN__
+		/* The Lua side comes back with the rest. */
+		if (c->count == c->capacity) {
+			break;
+		}
+#endif
 		while (!c->closed && c->count == c->capacity) {
 			c->waiters++;
 			COND_WAIT(&c->wake, &c->lock);
@@ -945,6 +1309,14 @@ EXPORT int threading_channel_push_many(threading_channel* c, const void* data, i
 	return pushed;
 }
 
+#ifdef __EMSCRIPTEN__
+/* As many of them as there is room for, without the first ones. */
+EXPORT int threading_channel_push_rest(threading_channel* c, const void* data, int from, int count)
+{
+	return threading_channel_push_many(c, (const unsigned char*)data + (size_t)from * (size_t)c->elem_size, count - from);
+}
+
+#endif
 EXPORT int threading_channel_pop_many(threading_channel* c, void* out, int max)
 {
 	unsigned char* target = (unsigned char*)out;

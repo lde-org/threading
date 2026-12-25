@@ -81,6 +81,7 @@ ffi.cdef [[
 ]]
 ---@return string
 local function findLibrary()
+	if jit.arch == "wasm32" then return "lthreading" end
 	local found = package.searchpath and package.searchpath("threading/lthreading", package.cpath)
 	if found then return found end
 	local source = debug.getinfo(1, "S").source
@@ -95,8 +96,10 @@ local function luaLibrary()
 	if ok then return platform.luaLibrary() end
 	error("threading: the Lua C API is not exported by this process")
 end
-local lua = luaLibrary()
 local api = ffi.new("threading_api")
+-- There the library is linked with Lua.
+if jit.arch == "wasm32" then return { lib = lib, api = api } end
+local lua = luaLibrary()
 ---@param namespace ffi.namespace*
 ---@param name string
 ---@return unknown

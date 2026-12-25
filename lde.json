@@ -4,7 +4,8 @@
 	"version": "0.3.3",
 	"dependencies": {},
 	"features": {
-		"android": ["threading.android"]
+		"android": ["threading.android"],
+		"web": ["threading.web"]
 	},
 	"devDependencies": {
 		"lde-test": { "git": "https://github.com/lde-org/lde" },

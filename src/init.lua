@@ -38,6 +38,14 @@ local sharedFree = lib.threading_shared_free
 local sharedData = lib.threading_shared_data
 local sharedSize = lib.threading_shared_size
 local sleepMs = lib.threading_sleep
+if jit.arch == "wasm32" then
+	local web = require("threading.web")
+	local waiting = web.functions(lib)
+	joinJob, sleepMs, channelWait = waiting.join, waiting.sleep, waiting.wait
+	channelPopWait, channelPopWaitSlot = waiting.popWait, waiting.popWaitSlot
+	channelPushSlot, channelPushString, channelPushMany = waiting.pushSlot, waiting.pushString, waiting.pushMany
+	web.runBetweenFrames(lib)
+end
 local unpack = unpack
 local floor = math.floor
 local max = math.max
